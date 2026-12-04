@@ -88,7 +88,7 @@ with tab1:
         ],
     })
     st.dataframe(income_df, use_container_width=True, hide_index=True)
-    if income:
+    if expenses > 0:
         st.markdown("**지출 비중**")
         expense_df = pd.DataFrame({
             "지출 항목": ["월세·관리비", "식비", "교통비", "통신비", "쇼핑·여가", "기타"],
@@ -112,7 +112,7 @@ with tab2:
         st.info(f"순자산(자산−부채): {net_assets:,.0f}원")
 
     bs = pd.DataFrame({
-        "구분": ["현금·통장", "저축·예금", "총자산", "대출·빌린 돈", "카드 미결제", "총부채", "순자산"],
+        "항목": ["현금·통장", "저축·예금", "총자산", "대출·빌린 돈", "카드 미결제", "총부채", "순자산"],
         "금액(원)": [cash, savings, assets, loan, card_due, liabilities, net_assets],
     })
     st.dataframe(bs, use_container_width=True, hide_index=True)
@@ -154,7 +154,7 @@ with tab3:
     st.markdown("#### 생성형 AI 피드백")
     st.info(
         "기본 재무 진단은 규칙 기반으로 작동합니다. "
-        "아래 '시기별 분석' 탭에서는 기간별 데이터를 비교하고 Gemini API를 이용해 추가 분석을 요청할 수 있습니다."
+        "오른쪽 '시기별 분석' 탭에서 기간별 데이터를 비교하고 Gemini API를 이용해 감사 스타일 분석을 생성할 수 있습니다."
     )
 
 # -------------------- Period comparison and Gemini AI --------------------
@@ -242,7 +242,6 @@ with tab4:
             st.metric("총지출", f"{p_expense:,.0f}원")
             st.metric("월 순손익", f"{p_income - p_expense:,.0f}원")
 
-    # Build comparison dataframe
     comparison_df = pd.DataFrame({
         "시기": period_names,
         "총수입": [period_data[p]["total_income"] for p in period_names],
@@ -277,7 +276,6 @@ with tab4:
     }).set_index("시기")
     st.bar_chart(category_compare)
 
-    # Calculate changes against semester period
     base = period_data["학기 중"]
     insights = []
     for period in ["시험기간", "방학기간"]:
@@ -302,7 +300,6 @@ with tab4:
         "해석과 실천 제안을 생성합니다."
     )
 
-    # Read the Gemini API key from Streamlit Cloud Secrets.
     try:
         api_key = st.secrets.get("GEMINI_API_KEY", "")
     except Exception:
@@ -322,127 +319,3 @@ with tab4:
 
 ```toml
 GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
-```
-
-4. 앱이 재시작된 뒤 이 탭을 새로고침합니다.
-5. API 키를 GitHub 코드에 직접 입력하거나 공개하지 마세요.
-""")
-    else:
-        st.success(f"Gemini API 키가 설정되어 있습니다. 분석 모델: `{GEMINI_MODEL}`")
-
-        if st.button("✨ AI 외부 감사인 보고서 생성", type="primary", disabled=not ai_available):
-            payload = {
-            # 기존 payload 내용
-        }
-
-        prompt = f"""
-        외부 감사인 관점에서 재무 데이터를 검토한다.
-        {json.dumps(payload, ensure_ascii=False, indent=2)}
-        """
-
-        with st.spinner("AI 외부 감사인이 재무 데이터를 검토하고 있습니다..."):
-            try:
-                client = genai.Client(api_key=api_key)
-                response = client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=prompt,
-                )
-                st.markdown(response.text)
-
-            except Exception as error:
-                st.error("AI 분석 중 오류가 발생했습니다.")
-                st.code(str(error))
-
-# -------------------- Export --------------------
-st.divider()
-all_rows = pd.concat([income_df, bs], ignore_index=True)
-col1, col2 = st.columns([1, 3])
-
-with col1:
-    st.download_button(
-        "📥 현재 재무 데이터 CSV 다운로드",
-        all_rows.to_csv(index=False).encode("utf-8-sig"),
-        file_name="my_financial_statements.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-with col2:
-    st.caption(
-        "현재 재무 데이터 CSV에는 손익계산서·재무상태표가 포함됩니다. "
-        "시기별 분석 자료는 아래 별도 파일로 내려받을 수 있습니다."
-    )
-
-period_export_rows = []
-for period in period_names:
-    values = period_data[period]
-    period_export_rows.append({
-        "시기": period,
-        "총수입": values["total_income"],
-        "총지출": values["total_expense"],
-        "순손익": values["net"],
-        "저축·잔여율(%)": round(values["saving_rate"], 1),
-    })
-    for key, label in category_labels.items():
-        period_export_rows.append({
-            "시기": period,
-            "항목": label,
-            "금액(원)": values[key],
-        })
-
-period_export_df = pd.DataFrame(period_export_rows)
-st.download_button(
-    "📥 시기별 분석 데이터 CSV 다운로드",
-    period_export_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="period_finance_comparison.csv",
-    mime="text/csv",
-)
-
-# -------------------- 독립 가능성 체크 (맨 끝 추가용) --------------------
-st.divider()
-st.subheader("🚀 완전 독립 가능성 체크")
-st.caption("입력한 현재 재무 상태(순자산·월 순손익·용돈 제외 수입)와 목표 금액을 기준으로 독립 준비 정도를 확인합니다.")
-
-g1, g2, g3 = st.columns(3)
-with g1:
-    target_goal = st.number_input("목표 독립 자금 (원)", min_value=0, value=8000000, step=500000, key="goal_seed_money")
-with g2:
-    target_monthly_exp = st.number_input("독립 후 예상 월 지출 (원)", min_value=100000, value=max(int(expenses), 800000), step=50000, key="goal_monthly_exp")
-with g3:
-    target_months = st.number_input("목표 달성 기간 (개월)", min_value=1, max_value=60, value=12, step=1, key="goal_months")
-
-self_income = wage + other_income
-remaining = max(target_goal - net_assets, 0)
-monthly_needed = remaining / target_months
-progress = min(max(net_assets / target_goal, 0.0), 1.0) if target_goal > 0 else 1.0
-diff_self = self_income - target_monthly_exp
-
-st.markdown("#### 1️⃣ 목표 자금까지 남은 금액")
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("현재 순자산", f"{net_assets:,.0f}원")
-m2.metric("목표까지 남은 금액", f"{remaining:,.0f}원")
-m3.metric("월 필요 저축액", f"{monthly_needed:,.0f}원")
-m4.metric("현재 월 순손익", f"{net_income:,.0f}원")
-
-st.progress(progress, text=f"목표 달성률: {progress * 100:.1f}%")
-
-if remaining == 0:
-    st.success("목표 독립 자금 기준을 충족했습니다.")
-elif net_income <= 0:
-    st.warning(f"목표까지 {remaining:,.0f}원이 남았고, 현재 월 순손익은 {net_income:,.0f}원입니다. 지출 조정이나 수입 증가로 먼저 흑자를 만드는 것이 좋습니다.")
-elif net_income >= monthly_needed:
-    est_months = remaining / net_income
-    st.info(f"현재 월 순손익({net_income:,.0f}원)으로 목표 저축액({monthly_needed:,.0f}원)을 감당할 수 있습니다. 이 추세면 약 {est_months:.1f}개월 뒤 도달 가능합니다.")
-else:
-    st.warning(f"목표 기간 내 달성을 위해 매월 {monthly_needed - net_income:,.0f}원의 추가 여유가 필요합니다.")
-
-st.markdown("#### 2️⃣ 용돈 없이 월 지출 감당 가능 여부")
-s1, s2, s3 = st.columns(3)
-s1.metric("용돈 제외 월 수입", f"{self_income:,.0f}원")
-s2.metric("독립 후 예상 월 지출", f"{target_monthly_exp:,.0f}원")
-s3.metric("월 여유 / 부족액", f"{diff_self:+,.0f}원")
-
-if diff_self >= 0:
-    st.success(f"용돈 없이도 예상 월 지출을 감당할 수 있습니다. (월 여유 {diff_self:,.0f}원)")
-else:
-    st.warning(f"용돈 없이 생활하려면 월 {abs(diff_self):,.0f}원이 부족합니다. 근로·기타 수입을 늘리거나 예상 월 지출을 낮춰야 합니다.")
