@@ -331,7 +331,7 @@ GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
         st.success(f"Gemini API 키가 설정되어 있습니다. 분석 모델: `{GEMINI_MODEL}`")
 
         if st.button("✨ AI 외부 감사인 보고서 생성", type="primary", disabled=not ai_available):
-        payload = {
+            payload = {
             # 기존 payload 내용
         }
 
