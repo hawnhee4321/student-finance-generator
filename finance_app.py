@@ -350,18 +350,68 @@ GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
             for period in period_names
         }
 
-        prompt = f"""
-너는 대학생의 재무습관을 돕는 교육용 재무 코치다. 아래 실제 입력 데이터를 비교해서 한국어로 분석해라.
-- 데이터가 보여주는 사실과 가능한 원인 추정을 구분해라. 데이터만으로 원인을 확정하지 마라.
-- 세 기간을 비교하고, 가장 눈에 띄는 수입/지출 변화와 지출 항목을 구체적인 금액으로 언급해라.
-- 저축·잔여율이 음수인 기간이 있다면 적자라고 설명하되 낙인찍지 마라.
-- 대학생의 학기/시험/방학 생활을 고려한 실행 가능한 조언 3개를 제안해라.
-- 사용자가 입력한 자료 외의 사실을 지어내지 마라.
-- 투자 추천이나 확정적 금융 조언은 하지 말고 교육용 설명으로 작성해라.
+     
+prompt = f"""
+너는 독립적이고 객관적인 외부 감사인의 관점에서
+대학생 개인 재무제표를 검토하는 전문 AI 감사인이다.
 
-데이터(JSON):
-{json.dumps(payload, ensure_ascii=False, indent=2)}
+다음은 사용자가 입력한 학기 중, 시험기간, 방학의
+수입 및 지출 데이터이다.
+
+[감사 목적]
+사용자의 재무 상태를 객관적으로 검토하고
+재무적 위험요소와 개선사항을 발견한다.
+
+[검토 절차]
+
+1. 재무제표 검토
+- 총수입과 총지출의 계산 관계 확인
+- 기간별 순손익 검토
+- 지출 항목별 비중 및 변화 분석
+- 제공된 자료만으로 확인할 수 없는 사항은
+  확인 불가라고 명시한다.
+
+2. 위험요소 발견
+- 특정 기간의 과도한 지출
+- 수입 대비 지출 비율 증가
+- 반복적인 적자 발생 가능성
+- 저축 여력 및 비상자금 부족 가능성
+- 시기별 소비패턴의 변화
+
+3. 외부 감사인 검토 의견
+다음 세 가지 중 하나로 평가한다.
+- 양호: 중대한 재무 위험이 발견되지 않음
+- 주의: 개선이 필요한 재무 항목이 발견됨
+- 위험: 중요한 재무 위험이 발견됨
+
+평가 근거와 구체적인 수치를 반드시 제시한다.
+입력 자료만으로 판단할 수 없는 사항은 추측하지 않는다.
+
+4. 개선 권고사항
+- 대학생의 학기 및 시험기간 생활패턴 고려
+- 방학기간 수입 활용 방안 제시
+- 구체적인 지출 개선 방법 3가지 제시
+- 다음 학기 재무관리 전략 제안
+
+[보고서 출력 형식]
+
+# 외부 감사인 재무 검토 보고서
+
+## 1. 종합 검토 의견
+## 2. 재무제표 검토 결과
+## 3. 주요 위험요소 및 발견사항
+## 4. 기간별 재무패턴 분석
+## 5. 감사인 개선 권고사항
+## 6. 최종 검토 의견
+
+객관적이고 전문적인 보고서 문체로 작성한다.
+수치와 판단 근거를 구분한다.
+실제 공인회계사의 법정 감사의견인 것처럼 표현하지 않는다.
+
+[사용자 재무 데이터]
+{payload}
 """
+
 
         with st.spinner("Gemini가 입력한 시기별 데이터를 비교하고 있습니다..."):
             try:
@@ -373,7 +423,7 @@ GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
                 analysis_text = response.text
 
                 if analysis_text and analysis_text.strip():
-                    st.markdown("#### AI 분석 결과")
+                    st.markdown("####📋 AI 외부 감사인 검토 보고서")
                     st.markdown(analysis_text)
                 else:
                     st.error(
@@ -432,3 +482,52 @@ st.download_button(
     file_name="period_finance_comparison.csv",
     mime="text/csv",
 )
+
+# -------------------- 독립 가능성 체크 (맨 끝 추가용) --------------------
+st.divider()
+st.subheader("🚀 완전 독립 가능성 체크")
+st.caption("입력한 현재 재무 상태(순자산·월 순손익·용돈 제외 수입)와 목표 금액을 기준으로 독립 준비 정도를 확인합니다.")
+
+g1, g2, g3 = st.columns(3)
+with g1:
+    target_goal = st.number_input("목표 독립 자금 (원)", min_value=0, value=8000000, step=500000, key="goal_seed_money")
+with g2:
+    target_monthly_exp = st.number_input("독립 후 예상 월 지출 (원)", min_value=100000, value=max(int(expenses), 800000), step=50000, key="goal_monthly_exp")
+with g3:
+    target_months = st.number_input("목표 달성 기간 (개월)", min_value=1, max_value=60, value=12, step=1, key="goal_months")
+
+self_income = wage + other_income
+remaining = max(target_goal - net_assets, 0)
+monthly_needed = remaining / target_months
+progress = min(max(net_assets / target_goal, 0.0), 1.0) if target_goal > 0 else 1.0
+diff_self = self_income - target_monthly_exp
+
+st.markdown("#### 1️⃣ 목표 자금까지 남은 금액")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("현재 순자산", f"{net_assets:,.0f}원")
+m2.metric("목표까지 남은 금액", f"{remaining:,.0f}원")
+m3.metric("월 필요 저축액", f"{monthly_needed:,.0f}원")
+m4.metric("현재 월 순손익", f"{net_income:,.0f}원")
+
+st.progress(progress, text=f"목표 달성률: {progress * 100:.1f}%")
+
+if remaining == 0:
+    st.success("목표 독립 자금 기준을 충족했습니다.")
+elif net_income <= 0:
+    st.warning(f"목표까지 {remaining:,.0f}원이 남았고, 현재 월 순손익은 {net_income:,.0f}원입니다. 지출 조정이나 수입 증가로 먼저 흑자를 만드는 것이 좋습니다.")
+elif net_income >= monthly_needed:
+    est_months = remaining / net_income
+    st.info(f"현재 월 순손익({net_income:,.0f}원)으로 목표 저축액({monthly_needed:,.0f}원)을 감당할 수 있습니다. 이 추세면 약 {est_months:.1f}개월 뒤 도달 가능합니다.")
+else:
+    st.warning(f"목표 기간 내 달성을 위해 매월 {monthly_needed - net_income:,.0f}원의 추가 여유가 필요합니다.")
+
+st.markdown("#### 2️⃣ 용돈 없이 월 지출 감당 가능 여부")
+s1, s2, s3 = st.columns(3)
+s1.metric("용돈 제외 월 수입", f"{self_income:,.0f}원")
+s2.metric("독립 후 예상 월 지출", f"{target_monthly_exp:,.0f}원")
+s3.metric("월 여유 / 부족액", f"{diff_self:+,.0f}원")
+
+if diff_self >= 0:
+    st.success(f"용돈 없이도 예상 월 지출을 감당할 수 있습니다. (월 여유 {diff_self:,.0f}원)")
+else:
+    st.warning(f"용돈 없이 생활하려면 월 {abs(diff_self):,.0f}원이 부족합니다. 근로·기타 수입을 늘리거나 예상 월 지출을 낮춰야 합니다.")
