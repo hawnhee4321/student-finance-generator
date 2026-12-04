@@ -330,112 +330,27 @@ GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
     else:
         st.success(f"Gemini API 키가 설정되어 있습니다. 분석 모델: `{GEMINI_MODEL}`")
 
-    if st.button("✨ 시기별 AI 분석 생성", type="primary", disabled=not ai_available):
+        if st.button("✨ AI 외부 감사인 보고서 생성", type="primary", disabled=not ai_available):
         payload = {
-            period: {
-                "income": period_data[period]["total_income"],
-                "expenses": period_data[period]["total_expense"],
-                "net": period_data[period]["net"],
-                "saving_rate_percent": round(period_data[period]["saving_rate"], 1),
-                "expense_breakdown": {
-                    label: period_data[period][key]
-                    for key, label in category_labels.items()
-                },
-                "income_breakdown": {
-                    "allowance": period_data[period]["allowance"],
-                    "wage": period_data[period]["wage"],
-                    "other_income": period_data[period]["other_income"],
-                },
-            }
-            for period in period_names
+            # 기존 payload 내용
         }
 
-     
-prompt = f"""
-너는 독립적이고 객관적인 외부 감사인의 관점에서
-대학생 개인 재무제표를 검토하는 전문 AI 감사인이다.
+        prompt = f"""
+        외부 감사인 관점에서 재무 데이터를 검토한다.
+        {json.dumps(payload, ensure_ascii=False, indent=2)}
+        """
 
-다음은 사용자가 입력한 학기 중, 시험기간, 방학의
-수입 및 지출 데이터이다.
-
-[감사 목적]
-사용자의 재무 상태를 객관적으로 검토하고
-재무적 위험요소와 개선사항을 발견한다.
-
-[검토 절차]
-
-1. 재무제표 검토
-- 총수입과 총지출의 계산 관계 확인
-- 기간별 순손익 검토
-- 지출 항목별 비중 및 변화 분석
-- 제공된 자료만으로 확인할 수 없는 사항은
-  확인 불가라고 명시한다.
-
-2. 위험요소 발견
-- 특정 기간의 과도한 지출
-- 수입 대비 지출 비율 증가
-- 반복적인 적자 발생 가능성
-- 저축 여력 및 비상자금 부족 가능성
-- 시기별 소비패턴의 변화
-
-3. 외부 감사인 검토 의견
-다음 세 가지 중 하나로 평가한다.
-- 양호: 중대한 재무 위험이 발견되지 않음
-- 주의: 개선이 필요한 재무 항목이 발견됨
-- 위험: 중요한 재무 위험이 발견됨
-
-평가 근거와 구체적인 수치를 반드시 제시한다.
-입력 자료만으로 판단할 수 없는 사항은 추측하지 않는다.
-
-4. 개선 권고사항
-- 대학생의 학기 및 시험기간 생활패턴 고려
-- 방학기간 수입 활용 방안 제시
-- 구체적인 지출 개선 방법 3가지 제시
-- 다음 학기 재무관리 전략 제안
-
-[보고서 출력 형식]
-
-# 외부 감사인 재무 검토 보고서
-
-## 1. 종합 검토 의견
-## 2. 재무제표 검토 결과
-## 3. 주요 위험요소 및 발견사항
-## 4. 기간별 재무패턴 분석
-## 5. 감사인 개선 권고사항
-## 6. 최종 검토 의견
-
-객관적이고 전문적인 보고서 문체로 작성한다.
-수치와 판단 근거를 구분한다.
-실제 공인회계사의 법정 감사의견인 것처럼 표현하지 않는다.
-
-[사용자 재무 데이터]
-{payload}
-"""
-
-
-        with st.spinner("Gemini가 입력한 시기별 데이터를 비교하고 있습니다..."):
+        with st.spinner("AI 외부 감사인이 재무 데이터를 검토하고 있습니다..."):
             try:
                 client = genai.Client(api_key=api_key)
                 response = client.models.generate_content(
                     model=GEMINI_MODEL,
                     contents=prompt,
                 )
-                analysis_text = response.text
+                st.markdown(response.text)
 
-                if analysis_text and analysis_text.strip():
-                    st.markdown("####📋 AI 외부 감사인 검토 보고서")
-                    st.markdown(analysis_text)
-                else:
-                    st.error(
-                        "Gemini에서 분석 문장을 받지 못했습니다. "
-                        "다른 모델을 선택하거나 잠시 후 다시 시도해 주세요."
-                    )
             except Exception as error:
-                st.error("Gemini AI 분석 중 오류가 발생했습니다.")
-                st.caption(
-                    "오류 상세 내용을 확인해 주세요. API 키, 모델 사용 가능 여부, "
-                    "무료 사용량 한도 및 네트워크 상태를 점검하면 됩니다."
-                )
+                st.error("AI 분석 중 오류가 발생했습니다.")
                 st.code(str(error))
 
 # -------------------- Export --------------------
