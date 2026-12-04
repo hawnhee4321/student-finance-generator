@@ -88,7 +88,7 @@ with tab1:
         ],
     })
     st.dataframe(income_df, use_container_width=True, hide_index=True)
-    if expenses > 0:
+    if income:
         st.markdown("**지출 비중**")
         expense_df = pd.DataFrame({
             "지출 항목": ["월세·관리비", "식비", "교통비", "통신비", "쇼핑·여가", "기타"],
@@ -112,7 +112,7 @@ with tab2:
         st.info(f"순자산(자산−부채): {net_assets:,.0f}원")
 
     bs = pd.DataFrame({
-        "항목": ["현금·통장", "저축·예금", "총자산", "대출·빌린 돈", "카드 미결제", "총부채", "순자산"],
+        "구분": ["현금·통장", "저축·예금", "총자산", "대출·빌린 돈", "카드 미결제", "총부채", "순자산"],
         "금액(원)": [cash, savings, assets, loan, card_due, liabilities, net_assets],
     })
     st.dataframe(bs, use_container_width=True, hide_index=True)
@@ -154,7 +154,7 @@ with tab3:
     st.markdown("#### 생성형 AI 피드백")
     st.info(
         "기본 재무 진단은 규칙 기반으로 작동합니다. "
-        "오른쪽 '시기별 분석' 탭에서 기간별 데이터를 비교하고 Gemini API를 이용해 감사 스타일 분석을 생성할 수 있습니다."
+        "아래 '시기별 분석' 탭에서는 기간별 데이터를 비교하고 Gemini API를 이용해 추가 분석을 요청할 수 있습니다."
     )
 
 # -------------------- Period comparison and Gemini AI --------------------
@@ -242,6 +242,7 @@ with tab4:
             st.metric("총지출", f"{p_expense:,.0f}원")
             st.metric("월 순손익", f"{p_income - p_expense:,.0f}원")
 
+    # Build comparison dataframe
     comparison_df = pd.DataFrame({
         "시기": period_names,
         "총수입": [period_data[p]["total_income"] for p in period_names],
@@ -276,6 +277,7 @@ with tab4:
     }).set_index("시기")
     st.bar_chart(category_compare)
 
+    # Calculate changes against semester period
     base = period_data["학기 중"]
     insights = []
     for period in ["시험기간", "방학기간"]:
@@ -300,6 +302,7 @@ with tab4:
         "해석과 실천 제안을 생성합니다."
     )
 
+    # Read the Gemini API key from Streamlit Cloud Secrets.
     try:
         api_key = st.secrets.get("GEMINI_API_KEY", "")
     except Exception:
@@ -319,3 +322,113 @@ with tab4:
 
 ```toml
 GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
+```
+
+4. 앱이 재시작된 뒤 이 탭을 새로고침합니다.
+5. API 키를 GitHub 코드에 직접 입력하거나 공개하지 마세요.
+""")
+    else:
+        st.success(f"Gemini API 키가 설정되어 있습니다. 분석 모델: `{GEMINI_MODEL}`")
+
+    if st.button("✨ 시기별 AI 분석 생성", type="primary", disabled=not ai_available):
+        payload = {
+            period: {
+                "income": period_data[period]["total_income"],
+                "expenses": period_data[period]["total_expense"],
+                "net": period_data[period]["net"],
+                "saving_rate_percent": round(period_data[period]["saving_rate"], 1),
+                "expense_breakdown": {
+                    label: period_data[period][key]
+                    for key, label in category_labels.items()
+                },
+                "income_breakdown": {
+                    "allowance": period_data[period]["allowance"],
+                    "wage": period_data[period]["wage"],
+                    "other_income": period_data[period]["other_income"],
+                },
+            }
+            for period in period_names
+        }
+
+        prompt = f"""
+너는 대학생의 재무습관을 돕는 교육용 재무 코치다. 아래 실제 입력 데이터를 비교해서 한국어로 분석해라.
+- 데이터가 보여주는 사실과 가능한 원인 추정을 구분해라. 데이터만으로 원인을 확정하지 마라.
+- 세 기간을 비교하고, 가장 눈에 띄는 수입/지출 변화와 지출 항목을 구체적인 금액으로 언급해라.
+- 저축·잔여율이 음수인 기간이 있다면 적자라고 설명하되 낙인찍지 마라.
+- 대학생의 학기/시험/방학 생활을 고려한 실행 가능한 조언 3개를 제안해라.
+- 사용자가 입력한 자료 외의 사실을 지어내지 마라.
+- 투자 추천이나 확정적 금융 조언은 하지 말고 교육용 설명으로 작성해라.
+
+데이터(JSON):
+{json.dumps(payload, ensure_ascii=False, indent=2)}
+"""
+
+        with st.spinner("Gemini가 입력한 시기별 데이터를 비교하고 있습니다..."):
+            try:
+                client = genai.Client(api_key=api_key)
+                response = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=prompt,
+                )
+                analysis_text = response.text
+
+                if analysis_text and analysis_text.strip():
+                    st.markdown("#### AI 분석 결과")
+                    st.markdown(analysis_text)
+                else:
+                    st.error(
+                        "Gemini에서 분석 문장을 받지 못했습니다. "
+                        "다른 모델을 선택하거나 잠시 후 다시 시도해 주세요."
+                    )
+            except Exception as error:
+                st.error("Gemini AI 분석 중 오류가 발생했습니다.")
+                st.caption(
+                    "오류 상세 내용을 확인해 주세요. API 키, 모델 사용 가능 여부, "
+                    "무료 사용량 한도 및 네트워크 상태를 점검하면 됩니다."
+                )
+                st.code(str(error))
+
+# -------------------- Export --------------------
+st.divider()
+all_rows = pd.concat([income_df, bs], ignore_index=True)
+col1, col2 = st.columns([1, 3])
+
+with col1:
+    st.download_button(
+        "📥 현재 재무 데이터 CSV 다운로드",
+        all_rows.to_csv(index=False).encode("utf-8-sig"),
+        file_name="my_financial_statements.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+with col2:
+    st.caption(
+        "현재 재무 데이터 CSV에는 손익계산서·재무상태표가 포함됩니다. "
+        "시기별 분석 자료는 아래 별도 파일로 내려받을 수 있습니다."
+    )
+
+period_export_rows = []
+for period in period_names:
+    values = period_data[period]
+    period_export_rows.append({
+        "시기": period,
+        "총수입": values["total_income"],
+        "총지출": values["total_expense"],
+        "순손익": values["net"],
+        "저축·잔여율(%)": round(values["saving_rate"], 1),
+    })
+    for key, label in category_labels.items():
+        period_export_rows.append({
+            "시기": period,
+            "항목": label,
+            "금액(원)": values[key],
+        })
+
+period_export_df = pd.DataFrame(period_export_rows)
+st.download_button(
+    "📥 시기별 분석 데이터 CSV 다운로드",
+    period_export_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="period_finance_comparison.csv",
+    mime="text/csv",
+)
