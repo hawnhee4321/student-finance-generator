@@ -1,806 +1,766 @@
+"""GitHub 교체용 단일 파일. 실행: streamlit run app.py
+finance_core.py 등 별도 계산 모듈은 필요하지 않습니다.
+"""
+from __future__ import annotations
+
+import hashlib
 import json
-import math
 
 import pandas as pd
 import streamlit as st
-from google import genai
 
-# -------------------- Page setup --------------------
+# -------------------- 단일 파일 계산 함수 시작 --------------------
+import math
+from collections.abc import Mapping
+
+INCOME_LABELS = {
+    "allowance": "용돈",
+    "wage": "알바·근로 수입",
+    "other_income": "기타 수입",
+}
+CURRENT_EXPENSE_LABELS = {
+    "rent": "월세·관리비",
+    "food": "식비",
+    "transport": "교통비",
+    "phone": "통신비",
+    "shopping": "쇼핑·여가",
+    "other_expense": "기타 지출",
+}
+PERIOD_EXPENSE_LABELS = {
+    "rent": "월세·관리비",
+    "food": "식비(카페·배달 제외)",
+    "transport": "교통비",
+    "phone": "통신비",
+    "cafe_delivery": "카페·배달",
+    "shopping": "쇼핑·여가",
+    "study": "교재·학업",
+    "other_expense": "기타 지출",
+}
+ASSET_LABELS = {"cash": "현금·통장 잔액", "savings": "저축·예금"}
+LIABILITY_LABELS = {"loan": "빌린 돈·대출 잔액", "card_due": "카드 미결제액"}
+PERIOD_NAMES = ("학기 중", "시험기간", "방학기간")
+
+
+def _amounts(values: Mapping, keys) -> dict[str, int]:
+    """누락·음수·소수 금액을 조용히 0원으로 바꾸지 않고 명확히 거부한다."""
+    result = {}
+    for key in keys:
+        value = values[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key}: 숫자 금액이 필요합니다.")
+        if not math.isfinite(value) or value < 0 or int(value) != value:
+            raise ValueError(f"{key}: 0 이상의 정수 금액이 필요합니다.")
+        result[key] = int(value)
+    return result
+
+
+def percentage(numerator: int | float, denominator: int | float):
+    """분모가 0이면 계산 불가(None). 무한대·가짜 0%를 만들지 않는다."""
+    return numerator / denominator * 100 if denominator > 0 else None
+
+
+def monthly_snapshot(values: Mapping) -> dict:
+    keys = [*INCOME_LABELS, *CURRENT_EXPENSE_LABELS, *ASSET_LABELS, *LIABILITY_LABELS]
+    amounts = _amounts(values, keys)
+    income = sum(amounts[k] for k in INCOME_LABELS)
+    expenses = sum(amounts[k] for k in CURRENT_EXPENSE_LABELS)
+    assets = sum(amounts[k] for k in ASSET_LABELS)
+    liabilities = sum(amounts[k] for k in LIABILITY_LABELS)
+    net = income - expenses
+    return {
+        "amounts": amounts,
+        "income": income,
+        "expenses": expenses,
+        "net_income": net,
+        "assets": assets,
+        "liabilities": liabilities,
+        "net_assets": assets - liabilities,
+        "saving_rate_percent": percentage(net, income),
+        "debt_ratio_percent": percentage(liabilities, assets),
+        "cash_reserve_months": amounts["cash"] / expenses if expenses > 0 else None,
+        "allowance_share_percent": percentage(amounts["allowance"], income),
+    }
+
+
+def period_snapshot(values: Mapping) -> dict:
+    amounts = _amounts(values, [*INCOME_LABELS, *PERIOD_EXPENSE_LABELS])
+    income = sum(amounts[k] for k in INCOME_LABELS)
+    expenses = sum(amounts[k] for k in PERIOD_EXPENSE_LABELS)
+    net = income - expenses
+    return {
+        "amounts": amounts,
+        "total_income": income,
+        "total_expense": expenses,
+        "net": net,
+        "saving_rate_percent": percentage(net, income),
+    }
+
+
+def period_changes(periods: Mapping) -> list[dict]:
+    base = periods["학기 중"]
+    result = []
+    for name in ("시험기간", "방학기간"):
+        data = periods[name]
+        income_diff = data["total_income"] - base["total_income"]
+        expense_diff = data["total_expense"] - base["total_expense"]
+        result.append({
+            "period": name,
+            "income_difference": income_diff,
+            "expense_difference": expense_diff,
+            "income_change_percent": percentage(income_diff, base["total_income"]),
+            "expense_change_percent": percentage(expense_diff, base["total_expense"]),
+        })
+    return result
+
+
+def independence_plan(snapshot: Mapping, goal: int, expected_expenses: int, months: int) -> dict:
+    goal = _amounts({"goal": goal}, ["goal"])["goal"]
+    expected_expenses = _amounts({"expenses": expected_expenses}, ["expenses"])["expenses"]
+    months = _amounts({"months": months}, ["months"])["months"]
+    if months < 1:
+        raise ValueError("목표 달성 기간은 1개월 이상이어야 합니다.")
+    net_assets = snapshot["net_assets"]
+    net_income = snapshot["net_income"]
+    remaining = max(goal - net_assets, 0) if goal > 0 else None
+    # 원 단위로 올림해 목표에 모자라는 저축액을 제시하지 않는다.
+    required = math.ceil(remaining / months) if remaining is not None else None
+    achievement = max(0.0, min(net_assets / goal * 100, 100.0)) if goal > 0 else None
+    if remaining == 0:
+        estimated_months = 0
+    elif remaining is not None and net_income > 0:
+        estimated_months = math.ceil(remaining / net_income)
+    else:
+        estimated_months = None
+    income_without_allowance = snapshot["amounts"]["wage"] + snapshot["amounts"]["other_income"]
+    return {
+        "goal_fund": goal,
+        "target_months": months,
+        "remaining_goal": remaining,
+        "required_monthly_saving": required,
+        "achievement_rate_percent": achievement,
+        "estimated_months_to_goal": estimated_months,
+        "estimated_independent_monthly_expenses": expected_expenses,
+        "income_without_allowance": income_without_allowance,
+        "independent_monthly_balance": income_without_allowance - expected_expenses,
+    }
+
+
+def review_snapshot(snapshot: Mapping) -> dict:
+    """재집계는 프로그램 내부 자기점검이지 증빙 감사가 아니다."""
+    a = snapshot["amounts"]
+    income = sum(a[k] for k in INCOME_LABELS)
+    expenses = sum(a[k] for k in CURRENT_EXPENSE_LABELS)
+    assets = sum(a[k] for k in ASSET_LABELS)
+    liabilities = sum(a[k] for k in LIABILITY_LABELS)
+    arithmetic_ok = (
+        snapshot["income"] == income
+        and snapshot["expenses"] == expenses
+        and snapshot["assets"] == assets
+        and snapshot["liabilities"] == liabilities
+        and snapshot["net_assets"] == assets - liabilities
+        and snapshot["net_income"] == income - expenses
+    )
+    notes = []
+    if a["card_due"] > 0:
+        notes.append(
+            "카드로 구입한 생활비를 지출에, 아직 갚지 않은 금액을 부채에 함께 반영하는 것 자체는 "
+            "중복 계산이 아닙니다. 카드 사용 때 지출로 기록했다면 결제대금 납부 때 같은 금액을 "
+            "다시 지출로 더하지 않았는지 확인하세요. 과거 달 카드 사용액도 이번 달 지출에 "
+            "무조건 다시 포함하지 마세요."
+        )
+    if a["loan"] > 0:
+        notes.append(
+            "차입금 잔액의 만기·이자·상환 예정액을 별도로 확인하세요. 대출 원금 수령은 일반 수입, "
+            "원금 상환은 생활비 지출과 구분해야 합니다. 이 앱에는 별도 현금흐름표가 없습니다."
+        )
+    if assets == 0:
+        notes.append("입력한 자산이 0원입니다. 실제로 보유한 현금·예금·기타 자산이 누락되지 않았는지 확인하세요.")
+    if a["other_income"] > 0 or a["other_expense"] > 0:
+        notes.append("기타 수입·지출의 거래 성격과 증빙을 확인하세요. 내부 계좌이체·저축이 중복 지출로 기록되지 않도록 구분하세요.")
+    notes.append(
+        "수입·지출은 같은 한 달의 금액, 자산·부채는 같은 월말의 잔액으로 맞추세요. "
+        "현재 입력만으로 전월 대비 순자산 증감과 당월 순손익을 대사할 수는 없습니다."
+    )
+    risks = []
+    if snapshot["net_income"] < 0:
+        risks.append(f"월간 지출이 수입보다 {-snapshot['net_income']:,}원 많습니다.")
+    ratio = snapshot["debt_ratio_percent"]
+    if assets == 0 and liabilities > 0:
+        risks.append("입력 자산은 0원이고 부채가 있습니다. 부채비율은 계산 불가이며 자산 누락과 상환 부담을 확인해야 합니다.")
+    elif ratio is not None and ratio >= 50:
+        risks.append(f"자산 대비 부채 비율은 {ratio:.1f}%입니다. 부채 구성과 상환 계획을 확인하세요.")
+    reserve = snapshot["cash_reserve_months"]
+    if reserve is not None and reserve < 1:
+        risks.append(f"현금 잔액은 입력한 월 지출의 약 {reserve:.1f}개월분입니다. 비상자금을 점검하세요.")
+    allowance_share = snapshot["allowance_share_percent"]
+    if allowance_share is not None and allowance_share >= 50:
+        risks.append(f"용돈이 총수입의 {allowance_share:.1f}%입니다. 용돈 중단 시 생활비 부족 여부를 별도로 점검하세요.")
+    return {
+        "arithmetic_consistency": arithmetic_ok,
+        "classification_notes": notes,
+        "risk_indicators": risks,
+        "limitations": [
+            "재집계는 같은 입력값을 이용한 프로그램 내부 점검이며 자료의 진위·완전성을 검증하지 않습니다.",
+            "부채비율 50%, 현금 1개월분, 용돈 비중 50%는 교육용 안내 기준이며 보편적·공식적 판정 기준이 아닙니다.",
+            "실제 증빙, 계좌, 계약서, 전월말 잔액 및 별도 현금흐름 자료를 확인하지 않았습니다.",
+        ],
+    }
+
+# -------------------- 단일 파일 계산 함수 끝 --------------------
+
+try:
+    from google import genai
+except ImportError:
+    genai = None
+
+# Streamlit의 첫 화면 설정 명령
 st.set_page_config(page_title="자취생 가상 재무제표", page_icon="💸", layout="wide")
 
-# Gemini model used for the AI analysis.
-# If this model is unavailable for your API key, check the model list in Google AI Studio.
-GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.5-flash"
+CURRENT_DEFAULTS = {
+    "allowance": 300_000, "wage": 600_000, "other_income": 0,
+    "rent": 350_000, "food": 250_000, "transport": 60_000,
+    "phone": 50_000, "shopping": 120_000, "other_expense": 30_000,
+    "cash": 800_000, "savings": 500_000, "loan": 0, "card_due": 80_000,
+}
+PERIOD_DEFAULTS = {
+    "학기 중": {
+        "allowance": 300_000, "wage": 400_000, "other_income": 0,
+        "rent": 350_000, "food": 250_000, "transport": 60_000,
+        "phone": 50_000, "cafe_delivery": 50_000, "shopping": 80_000,
+        "study": 30_000, "other_expense": 30_000,
+    },
+    "시험기간": {
+        "allowance": 300_000, "wage": 300_000, "other_income": 0,
+        "rent": 350_000, "food": 300_000, "transport": 60_000,
+        "phone": 50_000, "cafe_delivery": 120_000, "shopping": 50_000,
+        "study": 50_000, "other_expense": 30_000,
+    },
+    "방학기간": {
+        "allowance": 300_000, "wage": 800_000, "other_income": 0,
+        "rent": 350_000, "food": 200_000, "transport": 30_000,
+        "phone": 50_000, "cafe_delivery": 30_000, "shopping": 150_000,
+        "study": 50_000, "other_expense": 30_000,
+    },
+}
+
+
+def money(value, signed=False):
+    if value is None:
+        return "계산 불가"
+    return f"{value:+,.0f}원" if signed else f"{value:,.0f}원"
+
+
+def percent(value):
+    return "계산 불가" if value is None else f"{value:.1f}%"
+
+
+def months_text(value):
+    return "계산 불가" if value is None else f"{value:.1f}개월"
+
+
+def secret(name, default=""):
+    # 로컬 secrets 파일이 없어도 규칙 기반 기능은 계속 작동한다.
+    try:
+        value = st.secrets.get(name, default)
+    except Exception:
+        return default
+    return str(value).strip() if value is not None else default
+
+
+def csv_bytes(frame):
+    # 한글 Excel 호환을 위해 UTF-8 BOM을 포함한다.
+    return frame.to_csv(index=False).encode("utf-8-sig")
+
+
+def render_ai_panel(panel_key, title, button_label, payload, instructions, api_key, model):
+    """버튼을 눌렀을 때만 호출하고, 같은 입력의 결과만 세션에 다시 표시한다."""
+    st.markdown(f"### {title}")
+    st.caption(
+        "AI는 아래 분석에 필요한 입력 금액·자료 성격·계산 결과를 Google Gemini로 전송합니다. "
+        "이름·학번·계좌번호는 입력하지 마세요. API 키는 서버의 Secrets에서만 읽습니다."
+    )
+    ready = bool(api_key) and genai is not None and bool(model)
+    if not api_key:
+        st.warning("Gemini API 키가 없어 AI 생성만 비활성화되어 있습니다. 계산·비교·CSV 다운로드는 사용할 수 있습니다.")
+    if genai is None:
+        st.warning("AI 기능을 사용하려면 requirements.txt의 google-genai를 설치하세요.")
+    if not model:
+        st.warning("사이드바의 AI 설정에 사용 가능한 모델 ID를 입력하세요.")
+
+    with st.expander("AI로 전송할 데이터 확인"):
+        st.json(payload, expanded=False)
+    consent = st.checkbox(
+        "입력한 재무 데이터를 Gemini에 전송하는 데 동의합니다.",
+        key=f"{panel_key}_consent",
+    )
+    signature = hashlib.sha256(
+        json.dumps({"model": model, "payload": payload, "instructions": instructions},
+                   ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    state_key = f"{panel_key}_result"
+    if st.button(button_label, type="primary", key=f"{panel_key}_generate", disabled=not (ready and consent)):
+        prompt = (
+            instructions
+            + "\n\n공통 규칙: 한국어로 작성하라. 입력 데이터만 근거로 삼아라. "
+            "금액 계산은 제공된 Python 계산 결과를 우선하고, null은 계산 불가로 설명하라. "
+            "예시·가상 데이터라면 실제 사용자의 생활이나 실제 관측값이라고 표현하지 마라. "
+            "확인된 사실과 가능한 원인 추정을 구분하고 원인을 단정하지 마라. "
+            "투자 추천이나 확정적 금융 조언을 하지 마라.\n\n데이터(JSON):\n"
+            + json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        )
+        with st.spinner("Gemini가 입력 자료를 분석하고 있습니다…"):
+            try:
+                with genai.Client(api_key=api_key) as client:
+                    response = client.models.generate_content(model=model, contents=prompt)
+                    text = response.text
+                if not text or not text.strip():
+                    st.error("분석 문장을 받지 못했습니다. 잠시 후 다시 시도하거나 모델 설정을 확인하세요.")
+                else:
+                    st.session_state[state_key] = {"signature": signature, "text": text.strip()}
+            except Exception as error:
+                # 예외 문자열에는 요청 정보가 포함될 수 있으므로 키·원문을 화면에 노출하지 않는다.
+                code = getattr(error, "code", None)
+                suffix = f" (상태 코드: {code})" if isinstance(code, int) else ""
+                st.error("AI 요청에 실패했습니다." + suffix)
+                st.caption(
+                    "API 키, 모델 접근 권한, 할당량·결제 설정, 네트워크 상태를 확인하세요. "
+                    "무료 이용 가능 여부는 계정과 모델에 따라 다릅니다."
+                )
+    previous = st.session_state.get(state_key)
+    if previous:
+        if previous["signature"] == signature:
+            st.markdown("#### AI 생성 결과")
+            st.markdown(previous["text"])
+            st.download_button(
+                "📄 AI 결과 Markdown 다운로드",
+                previous["text"].encode("utf-8"),
+                file_name=f"{panel_key}_report.md",
+                mime="text/markdown",
+                key=f"{panel_key}_download",
+            )
+        else:
+            st.info("입력값 또는 모델이 변경되어 이전 AI 결과를 숨겼습니다. 현재 데이터로 다시 생성하세요.")
+
+
+def render_independence(snapshot):
+    st.divider()
+    st.header("🏡 대학생 완전 독립 준비 진단")
+    st.write("목표 목돈과 부모님 용돈 없이 생활할 때의 월 수지를 따로 점검합니다.")
+    st.subheader("① 나의 독립 목표 설정")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        goal = st.number_input(
+            "목표 독립 자금 (원)", min_value=0, value=10_000_000, step=500_000,
+            key="independence_goal", help="보증금·초기 정착비·비상금 등을 합산하세요. 0원은 목표 미설정입니다.",
+        )
+    with c2:
+        expected = st.number_input(
+            "독립 후 예상 월 지출 (원)", min_value=0,
+            value=max(snapshot["expenses"], 800_000), step=50_000,
+            key="estimated_independent_expenses",
+            help="처음 표시되는 예시값입니다. 사이드바 지출을 바꿔도 이 입력값은 자동으로 덮어쓰지 않습니다.",
+        )
+    with c3:
+        target = st.number_input(
+            "목표 달성 기간 (개월)", min_value=1, value=24, step=1,
+            key="independence_target_months",
+        )
+    plan = independence_plan(snapshot, goal, expected, target)
+    st.subheader("② 독립 자금 준비 현황")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("현재 순자산", money(snapshot["net_assets"]))
+    c2.metric("목표까지 남은 금액", money(plan["remaining_goal"]) if goal else "목표 미설정")
+    c3.metric("월 필요 저축액", money(plan["required_monthly_saving"]) if goal else "목표 미설정")
+    c4.metric("현재 월 순손익", money(snapshot["net_income"]))
+    if goal == 0:
+        st.info("목표 독립 자금을 0원보다 크게 설정하면 달성률과 필요 저축액을 계산합니다.")
+    else:
+        st.progress(plan["achievement_rate_percent"] / 100)
+        st.caption(
+            f"현재 순자산 기준 목표 달성률: {plan['achievement_rate_percent']:.1f}% "
+            f"({money(snapshot['net_assets'])} / 목표 {money(goal)}). 달성률 표시는 0~100%로 제한합니다."
+        )
+        if plan["remaining_goal"] == 0:
+            st.success("현재 순자산이 목표 독립 자금 이상입니다. 실제 사용 가능한 현금과 초기 비용을 다시 확인하세요.")
+        elif snapshot["net_income"] <= 0:
+            st.warning("현재 월 순손익이 0원 이하입니다. 목표 자금을 모으려면 월간 수지 개선이 먼저 필요합니다.")
+        elif snapshot["net_income"] >= plan["required_monthly_saving"]:
+            st.success(
+                f"현재 월 순손익을 모두 저축하고 같은 상태가 유지된다고 가정하면 "
+                f"약 {plan['estimated_months_to_goal']}개월 후 목표에 도달할 수 있습니다."
+            )
+        else:
+            shortfall = plan["required_monthly_saving"] - snapshot["net_income"]
+            st.warning(f"설정한 목표 기간을 맞추려면 매월 약 {money(shortfall)}의 추가 여유 자금이 필요합니다.")
+    st.caption(
+        "단순 가정: 현재 순자산을 모두 독립 자금으로 활용하고 월 순손익을 매월 저축합니다. "
+        "이자·물가·일시 지출은 반영하지 않았으며, 월 필요 저축액은 원 단위로 올림했습니다. "
+        "아래의 용돈 제외 생활비 진단과는 별도의 계산입니다."
+    )
+    st.subheader("③ 부모님 용돈 없이 독립생활 유지하기")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("용돈 제외 월수입", money(plan["income_without_allowance"]))
+    c2.metric("독립 후 예상 월 지출", money(expected))
+    balance = plan["independent_monthly_balance"]
+    c3.metric("월 여유 / 부족액", money(balance, signed=True))
+    if expected == 0:
+        st.warning("예상 월 지출이 0원입니다. 생활비 누락 여부를 확인하기 전에는 독립 가능 여부를 판단하기 어렵습니다.")
+    elif balance > 0:
+        st.success(f"입력한 수입과 지출만 비교하면 매월 {money(balance)}의 여유가 있습니다.")
+    elif balance == 0:
+        st.info("입력상 월수지가 0원으로 균형입니다. 비상 지출이나 추가 저축을 위한 여유는 없습니다.")
+    else:
+        st.warning(f"용돈 제외 수입으로는 매월 {money(-balance)}이 부족합니다. 수입 확보 또는 예상 지출 조정이 필요합니다.")
+    st.caption(
+        "근로·기타 수입의 지속 가능성, 대출 원금 상환, 초기 정착비와 예상치 못한 지출은 별도로 확인해야 합니다."
+    )
+    return plan
+
 
 st.markdown("""
 <style>
-.block-container{padding-top:1.6rem;max-width:1200px}
-[data-testid='stMetric']{background:#f4f7fb;padding:16px 18px;border-radius:14px;border:1px solid #e4eaf2}
-.hero{padding:22px 24px;border-radius:18px;background:linear-gradient(120deg,#10243d,#1e456b);color:white;margin-bottom:18px}
-.hero h1{color:white;margin:0}.hero p{color:#dce8f5;margin:6px 0 0}
-.section-note{padding:12px 16px;background:#f4f7fb;border-radius:12px;margin-bottom:10px}
+.block-container {padding-top: 1.6rem; max-width: 1200px;}
+[data-testid='stMetric'] {background: #f4f7fb; padding: 16px 18px;
+ border-radius: 14px; border: 1px solid #e4eaf2;}
+.hero {padding: 22px 24px; border-radius: 18px;
+ background: linear-gradient(120deg, #10243d, #1e456b); color: white; margin-bottom: 18px;}
+.hero h1 {color: white; margin: 0; font-size: 2rem;}
+.hero p {color: #dce8f5; margin: 6px 0 0;}
 </style>
+<div class="hero"><h1>💸 자취생 가상 재무제표</h1>
+<p>내 돈의 흐름을 기록하고 대학생활 시기별 소비 패턴을 비교해 보세요.</p></div>
 """, unsafe_allow_html=True)
+st.caption("교육용 단순 모형입니다. 기업의 정식 재무제표·금융 조언·실제 감사보고서를 대신하지 않습니다.")
 
-st.markdown(
-    '<div class="hero"><h1>💸 자취생 가상 재무제표</h1>'
-    '<p>내 돈의 흐름을 기록하고, 대학생활 시기별 소비 패턴까지 분석해 보세요.</p></div>',
-    unsafe_allow_html=True,
-)
-st.caption(
-    "교육용 시뮬레이션입니다. 입력값은 분석에 사용되며 실제 금융·세무 조언을 대체하지 않습니다."
-)
-
-# -------------------- Sidebar: Current month --------------------
+api_key = secret("GEMINI_API_KEY")
 with st.sidebar:
     st.header("🧾 이번 달 데이터")
-    st.write("현재 월의 수입·지출·자산·부채를 입력하세요.")
-    st.subheader("수입")
-    allowance = st.number_input("용돈 (원)", min_value=0, value=300000, step=10000, key="current_allowance")
-    wage = st.number_input("알바·근로 수입 (원)", min_value=0, value=600000, step=10000, key="current_wage")
-    other_income = st.number_input("기타 수입 (원)", min_value=0, value=0, step=10000, key="current_other_income")
+    current_source = st.radio(
+        "이번 달 자료의 성격", ["예시·가상 데이터", "직접 입력한 실제 데이터"], key="current_source",
+    )
+    st.caption("수입·지출은 같은 한 달, 자산·부채는 그 월말 잔액을 입력하세요. 초기값은 시연용 예시입니다.")
+    current_values = {}
+    for heading, labels in [
+        ("수입", INCOME_LABELS), ("지출", CURRENT_EXPENSE_LABELS),
+        ("자산", ASSET_LABELS), ("부채", LIABILITY_LABELS),
+    ]:
+        st.subheader(heading)
+        for key, label in labels.items():
+            current_values[key] = st.number_input(
+                f"{label} (원)", min_value=0, value=CURRENT_DEFAULTS[key],
+                step=50_000 if key in ASSET_LABELS or key == "loan" else 10_000,
+                key=f"current_{key}",
+            )
+    with st.expander("입력 시 주의사항"):
+        st.write(
+            "• 수입·지출과 월말 잔액을 각각 입력합니다. 두 자료는 전월 잔액 없이 자동 대사되지 않습니다.\n"
+            "• 저축계좌로 옮긴 돈과 계좌 간 이체는 생활비 지출에 중복 입력하지 마세요.\n"
+            "• 카드 사용액을 지출로 기록했다면 카드대금 납부 때 같은 거래를 다시 지출로 넣지 마세요.\n"
+            "• 대출 원금 수령·상환은 일반 생활 수입·지출과 구분하세요."
+        )
+    with st.expander("🤖 AI 설정"):
+        model = st.text_input(
+            "Gemini 모델 ID", value=secret("GEMINI_MODEL", DEFAULT_MODEL), key="gemini_model",
+            help="계정에서 이용 가능한 정확한 모델 ID를 입력하세요.",
+        ).strip()
+        st.caption("API 키는 코드에 넣지 말고 Streamlit Secrets에 설정하세요.")
+        st.markdown("[Google AI Studio에서 키 관리](https://aistudio.google.com/apikey)")
+        st.code('GEMINI_API_KEY = "발급받은_API_키"\nGEMINI_MODEL = "gemini-3.5-flash"', language="toml")
+        st.caption("Cloud: 앱 Settings → Secrets. 로컬: .streamlit/secrets.toml")
 
-    st.subheader("지출")
-    rent = st.number_input("월세·관리비 (원)", min_value=0, value=350000, step=10000, key="current_rent")
-    food = st.number_input("식비 (원)", min_value=0, value=250000, step=10000, key="current_food")
-    transport = st.number_input("교통비 (원)", min_value=0, value=60000, step=10000, key="current_transport")
-    phone = st.number_input("통신비 (원)", min_value=0, value=50000, step=10000, key="current_phone")
-    shopping = st.number_input("쇼핑·여가 (원)", min_value=0, value=120000, step=10000, key="current_shopping")
-    other_expense = st.number_input("기타 지출 (원)", min_value=0, value=30000, step=10000, key="current_other_expense")
-
-    st.subheader("자산")
-    cash = st.number_input("현금·통장 잔액 (원)", min_value=0, value=800000, step=50000, key="current_cash")
-    savings = st.number_input("저축·예금 (원)", min_value=0, value=500000, step=50000, key="current_savings")
-
-    st.subheader("부채")
-    loan = st.number_input("빌린 돈·대출 잔액 (원)", min_value=0, value=0, step=50000, key="current_loan")
-    card_due = st.number_input("이번 달 카드 미결제액 (원)", min_value=0, value=80000, step=10000, key="current_card_due")
-
-income = allowance + wage + other_income
-expenses = rent + food + transport + phone + shopping + other_expense
-net_income = income - expenses
-assets = cash + savings
-liabilities = loan + card_due
-net_assets = assets - liabilities
-
-# -------------------- Main summary --------------------
+snapshot = monthly_snapshot(current_values)
 st.subheader("📊 재무 요약")
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("월 총수입", f"{income:,.0f}원")
-k2.metric("월 총지출", f"{expenses:,.0f}원")
-k3.metric("월 순손익", f"{net_income:,.0f}원", delta=f"{net_income:,.0f}원")
-k4.metric("순자산", f"{net_assets:,.0f}원")
+k1.metric("월 총수입", money(snapshot["income"]))
+k2.metric("월 총지출", money(snapshot["expenses"]))
+k3.metric("월 순손익", money(snapshot["net_income"]))
+k4.metric("순자산", money(snapshot["net_assets"]))
+st.caption(f"이번 달 자료 성격: {current_source}. 순손익은 수입−지출, 순자산은 자산−부채입니다.")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    ["📑 손익계산서", "🏦 재무상태표", "🧠 재무 진단", "🎓 시기별 분석", "🔎 외부 감사인 검토"]
-)
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📑 손익계산서", "🏦 재무상태표", "🧠 재무 진단", "🎓 시기별 분석", "🔎 외부 감사인 검토",
+])
 
 with tab1:
-    st.subheader("월간 손익계산서")
-    income_df = pd.DataFrame({
-        "항목": [
-            "용돈", "알바·근로 수입", "기타 수입", "총수입",
-            "월세·관리비", "식비", "교통비", "통신비", "쇼핑·여가",
-            "기타 지출", "총지출", "당기순손익",
-        ],
-        "금액(원)": [
-            allowance, wage, other_income, income, rent, food, transport,
-            phone, shopping, other_expense, expenses, net_income,
-        ],
-    })
-    st.dataframe(income_df, use_container_width=True, hide_index=True)
-    if income:
-        st.markdown("**지출 비중**")
+    st.subheader("월간 손익계산서 · 교육용")
+    income_rows = []
+    for group, labels in [("수입", INCOME_LABELS), ("지출", CURRENT_EXPENSE_LABELS)]:
+        for key, label in labels.items():
+            income_rows.append({"구분": group, "항목": label, "금액(원)": current_values[key]})
+        total = snapshot["income"] if group == "수입" else snapshot["expenses"]
+        income_rows.append({"구분": group, "항목": f"총{group}", "금액(원)": total})
+    income_rows.append({"구분": "손익", "항목": "당기순손익", "금액(원)": snapshot["net_income"]})
+    income_df = pd.DataFrame(income_rows)
+    st.dataframe(income_df, width="stretch", hide_index=True)
+    st.markdown("#### 항목별 지출액 (원)")
+    if snapshot["expenses"] > 0:
         expense_df = pd.DataFrame({
-            "지출 항목": ["월세·관리비", "식비", "교통비", "통신비", "쇼핑·여가", "기타"],
-            "금액": [rent, food, transport, phone, shopping, other_expense],
-        })
-        st.bar_chart(expense_df.set_index("지출 항목"))
+            "지출 항목": list(CURRENT_EXPENSE_LABELS.values()),
+            "금액(원)": [current_values[k] for k in CURRENT_EXPENSE_LABELS],
+        }).set_index("지출 항목")
+        st.bar_chart(expense_df)
+    else:
+        st.info("입력한 지출이 0원입니다.")
+    st.caption("용돈 등을 생활 수입으로 보는 개인 재무 교육용 분류이며 기업회계의 수익 인식 모형과는 다릅니다.")
 
 with tab2:
-    st.subheader("현재 재무상태표")
+    st.subheader("현재 재무상태표 · 교육용")
     left, right = st.columns(2)
     with left:
         st.markdown("#### 자산")
-        st.write(f"현금·통장 잔액: **{cash:,.0f}원**")
-        st.write(f"저축·예금: **{savings:,.0f}원**")
-        st.success(f"총자산: {assets:,.0f}원")
+        for key, label in ASSET_LABELS.items():
+            st.write(f"{label}: **{money(current_values[key])}**")
+        st.success(f"총자산: {money(snapshot['assets'])}")
     with right:
         st.markdown("#### 부채 및 순자산")
-        st.write(f"대출·빌린 돈: **{loan:,.0f}원**")
-        st.write(f"카드 미결제액: **{card_due:,.0f}원**")
-        st.warning(f"총부채: {liabilities:,.0f}원")
-        st.info(f"순자산(자산−부채): {net_assets:,.0f}원")
-
-    bs = pd.DataFrame({
-        "구분": ["현금·통장", "저축·예금", "총자산", "대출·빌린 돈", "카드 미결제", "총부채", "순자산"],
-        "금액(원)": [cash, savings, assets, loan, card_due, liabilities, net_assets],
-    })
-    st.dataframe(bs, use_container_width=True, hide_index=True)
+        for key, label in LIABILITY_LABELS.items():
+            st.write(f"{label}: **{money(current_values[key])}**")
+        st.warning(f"총부채: {money(snapshot['liabilities'])}")
+        st.info(f"순자산(자산−부채): {money(snapshot['net_assets'])}")
+    balance_rows = [
+        {"구분": "자산", "항목": label, "금액(원)": current_values[key]}
+        for key, label in ASSET_LABELS.items()
+    ]
+    balance_rows.append({"구분": "자산", "항목": "총자산", "금액(원)": snapshot["assets"]})
+    balance_rows.extend([
+        {"구분": "부채", "항목": label, "금액(원)": current_values[key]}
+        for key, label in LIABILITY_LABELS.items()
+    ])
+    balance_rows.extend([
+        {"구분": "부채", "항목": "총부채", "금액(원)": snapshot["liabilities"]},
+        {"구분": "순자산", "항목": "순자산", "금액(원)": snapshot["net_assets"]},
+    ])
+    balance_df = pd.DataFrame(balance_rows)
+    st.dataframe(balance_df, width="stretch", hide_index=True)
 
 with tab3:
     st.subheader("재무 건강 진단")
-    saving_rate = (net_income / income * 100) if income else 0
-    debt_ratio = (liabilities / assets * 100) if assets else (100 if liabilities else 0)
-    reserve_months = cash / expenses if expenses else 0
-
     c1, c2, c3 = st.columns(3)
-    c1.metric("소득 대비 저축·잔여율", f"{saving_rate:.1f}%")
-    c2.metric("자산 대비 부채 비율", f"{debt_ratio:.1f}%")
-    c3.metric("현금으로 버틸 수 있는 기간", f"{reserve_months:.1f}개월")
-
+    c1.metric("수입 대비 잔여율", percent(snapshot["saving_rate_percent"]))
+    c2.metric("자산 대비 부채 비율", percent(snapshot["debt_ratio_percent"]))
+    c3.metric("현금으로 버틸 수 있는 기간", months_text(snapshot["cash_reserve_months"]))
+    st.caption("잔여율은 (수입−지출)÷수입이며 실제 저축계좌 입금률이 아닙니다. 분모가 0인 지표는 '계산 불가'입니다.")
     st.markdown("#### 자동 진단 결과")
-    feedback = []
-    if net_income < 0:
-        feedback.append("🔴 이번 달 지출이 수입보다 많습니다. 우선 쇼핑·여가 및 변동 지출 항목부터 조정해 보세요.")
-    elif saving_rate < 10:
-        feedback.append("🟡 수입 중 남는 금액이 적은 편입니다. 작은 금액부터 저축 목표를 정하고 고정 지출을 점검해 보세요.")
+    if snapshot["income"] == 0:
+        st.warning("수입이 0원이므로 수입 대비 잔여율은 계산할 수 없습니다. 수입 누락과 지출 충당 방법을 확인하세요.")
+    if snapshot["net_income"] < 0:
+        st.error(f"이번 달 지출이 수입보다 {money(-snapshot['net_income'])} 많습니다. 조정 가능한 변동 지출부터 살펴보세요.")
+    elif snapshot["income"] > 0 and snapshot["saving_rate_percent"] < 10:
+        st.warning("수입 중 남는 비중이 10% 미만입니다. 작은 저축 목표와 고정 지출을 점검하세요.")
+    elif snapshot["income"] > 0:
+        st.success("입력한 월 수지가 흑자입니다. 이 금액을 실제로 저축할 수 있는지 확인하고 목표를 세워보세요.")
+    ratio = snapshot["debt_ratio_percent"]
+    if snapshot["assets"] == 0 and snapshot["liabilities"] > 0:
+        st.warning("자산이 0원인데 부채가 있습니다. 부채비율을 100%로 가정하지 않으며 자산 누락과 상환 계획을 확인해야 합니다.")
+    elif ratio is not None and ratio >= 50:
+        st.warning("자산 대비 부채 비율이 교육용 안내선인 50% 이상입니다. 부채 성격과 상환 일정을 함께 보세요.")
+    elif snapshot["liabilities"] == 0:
+        st.info("입력한 부채가 없습니다. 입력하지 않은 미지급금이 없는지도 확인하세요.")
+    reserve = snapshot["cash_reserve_months"]
+    if reserve is None:
+        st.info("월 지출이 0원이므로 현금 보유 기간을 계산하지 않습니다. 지출 누락 여부를 확인하세요.")
+    elif reserve < 1:
+        st.warning("현금 잔액이 입력한 월 지출의 1개월분 미만입니다. 예기치 못한 지출에 대비한 비상금을 고려하세요.")
     else:
-        feedback.append("🟢 이번 달 수입보다 지출이 적어 잔액이 발생했습니다. 이 흐름을 지속할 수 있도록 저축 목표를 세워 보세요.")
+        st.success(f"현금 잔액은 입력한 월 지출의 약 {reserve:.1f}개월분입니다.")
+    st.caption("10%·50%·1개월은 이 앱의 교육용 안내 기준이며 개인별 적정 수준이나 공식 판정 기준이 아닙니다.")
+    st.info("생성형 AI 분석은 '시기별 분석'과 '외부 감사인 검토' 탭에서 별도 버튼을 눌러 요청할 수 있습니다.")
 
-    if assets and debt_ratio >= 50:
-        feedback.append("🟠 자산 대비 부채 비율이 높은 편으로 계산됩니다. 부채 내역과 상환 계획을 확인해 보세요.")
-    elif liabilities == 0:
-        feedback.append("🟢 입력한 부채가 없습니다. 카드 사용액도 결제 전에 지출로 관리하는 습관을 유지해 보세요.")
-
-    if reserve_months < 1:
-        feedback.append("🟡 현재 현금 잔액은 입력한 월 지출 기준 1개월 미만입니다. 예상치 못한 지출에 대비한 비상금을 고려해 보세요.")
-    else:
-        feedback.append(f"🟢 현재 현금 잔액은 입력한 월 지출 기준 약 {reserve_months:.1f}개월을 감당할 수 있는 수준입니다.")
-
-    for message in feedback:
-        st.write(message)
-
-    st.divider()
-    st.markdown("#### 생성형 AI 피드백")
-    st.info(
-        "기본 재무 진단은 규칙 기반으로 작동합니다. "
-        "아래 '시기별 분석' 탭에서는 기간별 데이터를 비교하고 Gemini API를 이용해 추가 분석을 요청할 수 있습니다."
-    )
-
-# -------------------- Period comparison and Gemini AI --------------------
 with tab4:
     st.subheader("🎓 대학생활 시기별 재무 패턴 분석")
-    st.write(
-        "학기 중, 시험기간, 방학 데이터를 각각 입력하면 Python이 기간별 차이를 계산합니다. "
-        "AI 분석은 입력한 데이터가 충분할 때 더 유용합니다."
-    )
-
-    period_names = ["학기 중", "시험기간", "방학기간"]
-    period_fields = [
-        ("용돈", "allowance"),
-        ("알바·근로 수입", "wage"),
-        ("기타 수입", "other_income"),
-        ("월세·관리비", "rent"),
-        ("식비", "food"),
-        ("교통비", "transport"),
-        ("통신비", "phone"),
-        ("카페·배달", "cafe_delivery"),
-        ("쇼핑·여가", "shopping"),
-        ("교재·학업", "study"),
-        ("기타 지출", "other_expense"),
-    ]
-
-    default_values = {
-        "학기 중": {
-            "allowance": 300000, "wage": 400000, "other_income": 0,
-            "rent": 350000, "food": 250000, "transport": 60000,
-            "phone": 50000, "cafe_delivery": 50000, "shopping": 80000,
-            "study": 30000, "other_expense": 30000,
-        },
-        "시험기간": {
-            "allowance": 300000, "wage": 300000, "other_income": 0,
-            "rent": 350000, "food": 300000, "transport": 60000,
-            "phone": 50000, "cafe_delivery": 120000, "shopping": 50000,
-            "study": 50000, "other_expense": 30000,
-        },
-        "방학기간": {
-            "allowance": 300000, "wage": 800000, "other_income": 0,
-            "rent": 350000, "food": 200000, "transport": 30000,
-            "phone": 50000, "cafe_delivery": 30000, "shopping": 150000,
-            "study": 50000, "other_expense": 30000,
-        },
-    }
-
+    st.write("학기 중·시험기간·방학기간을 모두 '한 달 기준' 금액으로 입력해 비교합니다.")
     st.caption(
-        "입력창은 예시값이 포함되어 있습니다. 본인 데이터가 없다면 0으로 바꾸거나, "
-        "예시를 참고해 가상의 시연 데이터를 사용할 수 있습니다."
+        "이 입력은 사이드바의 이번 달 자료와 별개입니다. 기간 길이가 다르면 먼저 한 달 기준으로 환산하세요. "
+        "초기값은 예시이며, 식비에는 별도 카페·배달 금액을 다시 넣지 마세요."
     )
-
+    period_source = st.radio(
+        "시기별 자료의 성격", ["예시·가상 데이터", "직접 입력한 실제 데이터"],
+        horizontal=True, key="period_source",
+    )
     period_data = {}
     period_cols = st.columns(3)
-
-    for idx, period_name in enumerate(period_names):
+    for idx, name in enumerate(PERIOD_NAMES):
         with period_cols[idx]:
-            emoji = "🌸" if period_name == "학기 중" else "📚" if period_name == "시험기간" else "🏖️"
-            st.markdown(f"### {emoji} {period_name}")
+            emoji = ["🌸", "📚", "🏖️"][idx]
+            st.markdown(f"### {emoji} {name}")
+            values = {}
             with st.container(border=True):
-                values = {}
-                for label, key in period_fields:
+                for key, label in {**INCOME_LABELS, **PERIOD_EXPENSE_LABELS}.items():
                     values[key] = st.number_input(
-                        f"{label} (원)",
-                        min_value=0,
-                        value=default_values[period_name][key],
-                        step=10000,
-                        key=f"period_{period_name}_{key}",
+                        f"{label} (원)", min_value=0, value=PERIOD_DEFAULTS[name][key],
+                        step=10_000, key=f"period_{name}_{key}",
                     )
-
-            p_income = values["allowance"] + values["wage"] + values["other_income"]
-            p_expense = sum(
-                values[key]
-                for key in [
-                    "rent", "food", "transport", "phone",
-                    "cafe_delivery", "shopping", "study", "other_expense",
-                ]
-            )
-            values["total_income"] = p_income
-            values["total_expense"] = p_expense
-            values["net"] = p_income - p_expense
-            values["saving_rate"] = (values["net"] / p_income * 100) if p_income else 0
-            period_data[period_name] = values
-
-            st.metric("총수입", f"{p_income:,.0f}원")
-            st.metric("총지출", f"{p_expense:,.0f}원")
-            st.metric("월 순손익", f"{p_income - p_expense:,.0f}원")
-
-    # Build comparison dataframe
-    comparison_df = pd.DataFrame({
-        "시기": period_names,
-        "총수입": [period_data[p]["total_income"] for p in period_names],
-        "총지출": [period_data[p]["total_expense"] for p in period_names],
-        "순손익": [period_data[p]["net"] for p in period_names],
-        "저축·잔여율(%)": [round(period_data[p]["saving_rate"], 1) for p in period_names],
-    })
-
+            data = period_snapshot(values)
+            period_data[name] = data
+            st.metric("총수입", money(data["total_income"]))
+            st.metric("총지출", money(data["total_expense"]))
+            st.metric("월 순손익", money(data["net"]))
+    comparison_df = pd.DataFrame([
+        {
+            "시기": name, "총수입": data["total_income"], "총지출": data["total_expense"],
+            "순손익": data["net"],
+            "수입 대비 잔여율(%)": None if data["saving_rate_percent"] is None else round(data["saving_rate_percent"], 1),
+        }
+        for name, data in period_data.items()
+    ])
     st.divider()
-    st.markdown("### 📈 기간별 비교")
-    st.dataframe(comparison_df, use_container_width=True, hide_index=True)
-    chart_df = comparison_df.set_index("시기")[["총수입", "총지출"]]
-    st.bar_chart(chart_df)
-
-    st.markdown("#### 항목별 지출 비교")
-    category_labels = {
-        "rent": "월세·관리비",
-        "food": "식비",
-        "transport": "교통비",
-        "phone": "통신비",
-        "cafe_delivery": "카페·배달",
-        "shopping": "쇼핑·여가",
-        "study": "교재·학업",
-        "other_expense": "기타 지출",
-    }
+    st.markdown("### 📈 기간별 비교 · 월 기준")
+    st.dataframe(comparison_df, width="stretch", hide_index=True)
+    st.caption("수입이 0원인 시기의 잔여율은 빈칸(계산 불가)으로 표시합니다.")
+    st.bar_chart(comparison_df.set_index("시기")[["총수입", "총지출"]], stack=False)
+    st.markdown("#### 항목별 지출 비교 (원)")
     category_compare = pd.DataFrame({
-        "시기": period_names,
-        **{
-            label: [period_data[p][key] for p in period_names]
-            for key, label in category_labels.items()
-        },
-    }).set_index("시기")
+        label: [period_data[p]["amounts"][key] for p in PERIOD_NAMES]
+        for key, label in PERIOD_EXPENSE_LABELS.items()
+    }, index=list(PERIOD_NAMES))
+    category_compare.index.name = "시기"
     st.bar_chart(category_compare)
-
-    # Calculate changes against semester period
-    base = period_data["학기 중"]
-    insights = []
-    for period in ["시험기간", "방학기간"]:
-        data = period_data[period]
-        income_diff = data["total_income"] - base["total_income"]
-        expense_diff = data["total_expense"] - base["total_expense"]
-        income_pct = income_diff / base["total_income"] * 100 if base["total_income"] else 0
-        expense_pct = expense_diff / base["total_expense"] * 100 if base["total_expense"] else 0
-        insights.append(
-            f"**{period}**: 학기 중 대비 수입 {income_diff:+,.0f}원 ({income_pct:+.1f}%), "
-            f"지출 {expense_diff:+,.0f}원 ({expense_pct:+.1f}%)"
-        )
-
+    changes = period_changes(period_data)
     st.markdown("#### 자동 비교 요약")
-    for item in insights:
-        st.write(item)
-
-    st.divider()
-    st.markdown("### 🤖 Gemini 생성형 AI 맞춤 분석")
-    st.write(
-        "아래 버튼을 누르면 기간별 수입·지출·항목 변화 데이터가 Gemini에 전달되어 "
-        "해석과 실천 제안을 생성합니다."
-    )
-
-    # Read the Gemini API key from Streamlit Cloud Secrets.
-    try:
-        api_key = st.secrets.get("GEMINI_API_KEY", "")
-    except Exception:
-        api_key = ""
-
-    ai_available = bool(api_key)
-    if not ai_available:
-        st.warning(
-            "Gemini API 키가 아직 설정되지 않았습니다. "
-            "비교 그래프와 자동 비교 요약은 API 키 없이도 작동합니다."
+    for item in changes:
+        ip = item["income_change_percent"]
+        ep = item["expense_change_percent"]
+        income_change = "기준 수입 0원: 증감률 계산 불가" if ip is None else f"{ip:+.1f}%"
+        expense_change = "기준 지출 0원: 증감률 계산 불가" if ep is None else f"{ep:+.1f}%"
+        st.write(
+            f"**{item['period']}**: 학기 중 대비 수입 {money(item['income_difference'], signed=True)} "
+            f"({income_change}), 지출 {money(item['expense_difference'], signed=True)} ({expense_change})"
         )
-        with st.expander("Streamlit Cloud에 Gemini API 키 설정하기"):
-            st.markdown("""
-1. [Google AI Studio](https://aistudio.google.com/apikey)에서 Gemini API 키를 발급받습니다.
-2. Streamlit Cloud에서 배포 앱의 **Settings → Secrets**로 이동합니다.
-3. 아래 내용을 입력하고 저장합니다.
-
-```toml
-GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
-```
-
-4. 앱이 재시작된 뒤 이 탭을 새로고침합니다.
-5. API 키를 GitHub 코드에 직접 입력하거나 공개하지 마세요.
-""")
-    else:
-        st.success(f"Gemini API 키가 설정되어 있습니다. 분석 모델: `{GEMINI_MODEL}`")
-
-    if st.button("✨ 시기별 AI 분석 생성", type="primary", disabled=not ai_available):
-        payload = {
-            period: {
-                "income": period_data[period]["total_income"],
-                "expenses": period_data[period]["total_expense"],
-                "net": period_data[period]["net"],
-                "saving_rate_percent": round(period_data[period]["saving_rate"], 1),
-                "expense_breakdown": {
-                    label: period_data[period][key]
-                    for key, label in category_labels.items()
-                },
-                "income_breakdown": {
-                    "allowance": period_data[period]["allowance"],
-                    "wage": period_data[period]["wage"],
-                    "other_income": period_data[period]["other_income"],
-                },
+    period_payload = {
+        "data_source": period_source,
+        "comparison_unit": "모든 기간은 월 기준 원 단위",
+        "expense_classification": "식비는 별도 카페·배달 지출을 제외함",
+        "periods": {
+            name: {
+                "income": data["total_income"], "expenses": data["total_expense"],
+                "net": data["net"], "saving_rate_percent": data["saving_rate_percent"],
+                "income_breakdown": {label: data["amounts"][k] for k, label in INCOME_LABELS.items()},
+                "expense_breakdown": {label: data["amounts"][k] for k, label in PERIOD_EXPENSE_LABELS.items()},
             }
-            for period in period_names
-        }
-
-        prompt = f"""
-너는 대학생의 재무습관을 돕는 교육용 재무 코치다. 아래 실제 입력 데이터를 비교해서 한국어로 분석해라.
-- 데이터가 보여주는 사실과 가능한 원인 추정을 구분해라. 데이터만으로 원인을 확정하지 마라.
-- 세 기간을 비교하고, 가장 눈에 띄는 수입/지출 변화와 지출 항목을 구체적인 금액으로 언급해라.
-- 저축·잔여율이 음수인 기간이 있다면 적자라고 설명하되 낙인찍지 마라.
-- 대학생의 학기/시험/방학 생활을 고려한 실행 가능한 조언 3개를 제안해라.
-- 사용자가 입력한 자료 외의 사실을 지어내지 마라.
-- 투자 추천이나 확정적 금융 조언은 하지 말고 교육용 설명으로 작성해라.
-
-데이터(JSON):
-{json.dumps(payload, ensure_ascii=False, indent=2)}
-"""
-
-        with st.spinner("Gemini가 입력한 시기별 데이터를 비교하고 있습니다..."):
-            try:
-                client = genai.Client(api_key=api_key)
-                response = client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=prompt,
-                )
-                analysis_text = response.text
-
-                if analysis_text and analysis_text.strip():
-                    st.markdown("#### AI 분석 결과")
-                    st.markdown(analysis_text)
-                else:
-                    st.error(
-                        "Gemini에서 분석 문장을 받지 못했습니다. "
-                        "다른 모델을 선택하거나 잠시 후 다시 시도해 주세요."
-                    )
-            except Exception as error:
-                st.error("Gemini AI 분석 중 오류가 발생했습니다.")
-                st.caption(
-                    "오류 상세 내용을 확인해 주세요. API 키, 모델 사용 가능 여부, "
-                    "무료 사용량 한도 및 네트워크 상태를 점검하면 됩니다."
-                )
-                st.code(str(error))
-
-
-# -------------------- External auditor-style review --------------------
-with tab5:
-    st.subheader("🔎 외부 감사인 관점의 재무 검토")
-    st.write(
-        "입력된 재무자료의 계산 일관성, 분류 및 누락 가능성, 재무 위험을 "
-        "검토하고 교육용 검토 의견과 개선 권고를 제공합니다."
-    )
-    st.info(
-        "이 기능은 입력값을 바탕으로 한 교육용 모의 검토입니다. "
-        "법정 외부감사, 회계감사 기준에 따른 감사업무 또는 실제 감사의견이 아닙니다."
-    )
-
-    # Deterministic checks are performed in Python before asking Gemini to interpret them.
-    audit_checks = []
-
-    # 1) Arithmetic and statement consistency
-    calculated_income = allowance + wage + other_income
-    calculated_expenses = rent + food + transport + phone + shopping + other_expense
-    calculated_assets = cash + savings
-    calculated_liabilities = loan + card_due
-    calculated_net_assets = calculated_assets - calculated_liabilities
-
-    arithmetic_ok = (
-        income == calculated_income
-        and expenses == calculated_expenses
-        and assets == calculated_assets
-        and liabilities == calculated_liabilities
-        and net_assets == calculated_net_assets
-        and net_income == income - expenses
-    )
-    audit_checks.append({
-        "검토 영역": "계산 일관성",
-        "결과": "정상" if arithmetic_ok else "확인 필요",
-        "검토 내용": "입력 항목 합계와 요약 수치의 일치 여부"
-    })
-
-    # 2) Classification and completeness prompts. These are not asserted as errors.
-    classification_notes = []
-    if card_due > 0:
-        classification_notes.append(
-            "카드 미결제액이 부채로 반영되어 있습니다. 해당 카드 사용액이 지출에도 이미 포함됐는지 확인해 이중 계산 여부를 점검하세요."
-        )
-    if loan > 0:
-        classification_notes.append(
-            "대출·차입금 잔액이 입력되어 있습니다. 상환 예정액, 이자 및 만기 정보를 별도로 확인하세요."
-        )
-    if cash == 0 and savings == 0:
-        classification_notes.append(
-            "현금·통장 및 저축·예금 잔액이 모두 0원입니다. 실제 보유 자산의 누락 여부를 확인하세요."
-        )
-    if other_income > 0 or other_expense > 0:
-        classification_notes.append(
-            "기타 수입·지출 항목이 존재합니다. 거래 성격을 설명할 수 있도록 세부 내역이나 증빙을 보관하는 것이 좋습니다."
-        )
-    if not classification_notes:
-        classification_notes.append(
-            "현재 입력값만으로 뚜렷한 분류 확인 항목은 발견되지 않았습니다. 다만 입력하지 않은 계좌, 현금, 미지급금 등이 없는지는 별도로 확인해야 합니다."
-        )
-
-    audit_checks.append({
-        "검토 영역": "분류 및 완전성",
-        "결과": "추가 확인" if any([card_due > 0, loan > 0, cash == 0 and savings == 0, other_income > 0, other_expense > 0]) else "자료 확인",
-        "검토 내용": "카드 미결제액, 차입금, 기타 항목 및 미입력 자산·부채 가능성"
-    })
-
-    # 3) Financial risk indicators
-    audit_risks = []
-    if net_income < 0:
-        audit_risks.append("월간 지출이 수입을 초과하여 적자가 발생했습니다.")
-    if assets > 0 and debt_ratio >= 50:
-        audit_risks.append(f"자산 대비 부채 비율이 {debt_ratio:.1f}%로 계산됩니다. 부채 구성과 상환 능력을 추가 검토하세요.")
-    elif assets == 0 and liabilities > 0:
-        audit_risks.append("입력된 자산은 0원이고 부채는 존재합니다. 자산 누락 여부와 단기 상환 부담을 확인하세요.")
-    if expenses > 0 and reserve_months < 1:
-        audit_risks.append(f"현금 잔액으로 감당 가능한 기간이 약 {reserve_months:.1f}개월입니다. 비상자금 부족 가능성이 있습니다.")
-    if income > 0 and wage / income < 0.25 and allowance > 0:
-        audit_risks.append("총수입 중 용돈 비중이 상대적으로 큽니다. 용돈이 중단될 경우를 가정한 별도 현금흐름 검토가 필요합니다.")
-    if not audit_risks:
-        audit_risks.append("현재 계산된 주요 지표에서 뚜렷한 경고 신호는 확인되지 않았습니다. 이는 입력자료의 완전성이나 미래의 안정성을 보증하지 않습니다.")
-
-    audit_checks.append({
-        "검토 영역": "재무 위험",
-        "결과": "주의" if net_income < 0 or (assets > 0 and debt_ratio >= 50) or (expenses > 0 and reserve_months < 1) else "지표 확인",
-        "검토 내용": "월간 손익, 부채 비율, 현금 보유 기간 및 수입 의존도"
-    })
-
-    audit_df = pd.DataFrame(audit_checks)
-    st.markdown("### ① 검토 항목별 결과")
-    st.dataframe(audit_df, use_container_width=True, hide_index=True)
-
-    audit_col1, audit_col2, audit_col3 = st.columns(3)
-    audit_col1.metric("계산 일관성", "정상" if arithmetic_ok else "확인 필요")
-    audit_col2.metric("자산 대비 부채 비율", f"{debt_ratio:.1f}%")
-    audit_col3.metric("현금 보유 기간", f"{reserve_months:.1f}개월")
-
-    st.markdown("### ② 확인이 필요한 사항")
-    for note in classification_notes:
-        st.write(f"• {note}")
-    for risk in audit_risks:
-        st.warning(risk)
-
-    st.markdown("### ③ 외부 감사인 관점의 검토 범위")
-    st.write(
-        "- **재무제표 계산:** 입력된 수입·지출·자산·부채 합계 및 순자산 계산을 재검산합니다.\n"
-        "- **분류 및 완전성:** 카드 미결제액, 차입금, 기타 항목과 입력 누락 가능성을 확인하도록 안내합니다.\n"
-        "- **위험 평가:** 적자, 부채 부담, 현금 보유 기간 및 수입 의존도를 검토합니다.\n"
-        "- **증빙 확인:** 실제 거래내역·영수증·계좌 잔액을 확인하지 못하므로 자료의 진위나 완전성을 확정하지 않습니다."
-    )
-
+            for name, data in period_data.items()
+        },
+        "changes_from_semester": changes,
+    }
     st.divider()
-    st.markdown("### ④ Gemini AI 검토 의견 및 개선 권고")
-    st.write(
-        "Python이 계산한 지표와 확인 사항을 Gemini에 전달해 종합적인 교육용 검토 보고서를 생성합니다."
+    render_ai_panel(
+        "period", "🤖 Gemini 생성형 AI 맞춤 분석", "✨ 시기별 AI 분석 생성", period_payload,
+        "너는 대학생 재무습관을 돕는 교육용 코치다. 세 시기의 수입·지출·잔여율을 비교하고 "
+        "눈에 띄는 변화와 항목을 구체적인 금액으로 설명하라. 음수 수지는 적자로 설명하되 낙인찍지 마라. "
+        "대학의 학기·시험·방학을 고려한 실행 가능한 제안 3개를 제시하라. "
+        "기간 길이는 모두 한 달로 통일되었다는 점을 지켜라.",
+        api_key, model,
     )
 
-    if st.button("🔎 외부 감사인 검토 보고서 생성", type="primary", key="generate_auditor_report", disabled=not ai_available):
-        audit_payload = {
-            "monthly_financials": {
-                "income": income,
-                "income_breakdown": {
-                    "allowance": allowance,
-                    "wage": wage,
-                    "other_income": other_income
-                },
-                "expenses": expenses,
-                "expense_breakdown": {
-                    "rent": rent,
-                    "food": food,
-                    "transport": transport,
-                    "phone": phone,
-                    "shopping_leisure": shopping,
-                    "other_expense": other_expense
-                },
-                "net_income": net_income,
-                "assets": assets,
-                "asset_breakdown": {"cash": cash, "savings": savings},
-                "liabilities": liabilities,
-                "liability_breakdown": {"loan": loan, "card_due": card_due},
-                "net_assets": net_assets,
-                "saving_rate_percent": round(saving_rate, 1),
-                "debt_ratio_percent": round(debt_ratio, 1),
-                "cash_reserve_months": round(reserve_months, 1)
-            },
-            "period_comparison": {
-                period: {
-                    "income": period_data[period]["total_income"],
-                    "expenses": period_data[period]["total_expense"],
-                    "net": period_data[period]["net"],
-                    "saving_rate_percent": round(period_data[period]["saving_rate"], 1)
-                }
-                for period in period_names
-            },
-            "independence_plan": {
-                "goal_fund": independence_goal,
-                "remaining_goal": remaining_goal,
-                "required_monthly_saving": round(required_monthly_saving),
-                "estimated_independent_monthly_expenses": estimated_independent_expenses,
-                "income_without_allowance": income_without_allowance,
-                "independent_monthly_balance": independent_monthly_balance
-            },
-            "python_checks": {
-                "arithmetic_consistency": arithmetic_ok,
-                "classification_notes": classification_notes,
-                "risk_indicators": audit_risks
-            }
-        }
-
-        audit_prompt = f"""
-너는 대학생의 개인 재무자료를 검토하는 교육용 외부 감사인 역할을 수행한다.
-아래 제공된 입력 데이터만을 근거로 한국어 검토 보고서를 작성하라.
-
-중요한 제한:
-- 이 결과는 교육용 모의 검토이며 법정 외부감사, 실제 회계감사 또는 감사의견이 아니다.
-- 실제 증빙, 계좌, 계약서, 영수증을 확인하지 않았으므로 자료의 진위·완전성을 확정하지 마라.
-- 확인된 계산 사실, 잠재적 위험, 추가 확인이 필요한 사항을 명확히 구분하라.
-- 데이터에 없는 거래나 사실을 만들어내지 마라.
-- 오류가 확정되지 않은 경우 '오류'라고 단정하지 말고 '확인 필요' 또는 '누락 가능성'이라고 표현하라.
-- 카드 미결제액이 부채로 반영된 점과 카드 사용액이 지출에도 포함됐을 때의 이중 계산 가능성을 검토하라.
-- 개인 재무자료이므로 기업회계기준 위반이나 적정/한정/부적정/의견거절 등 법정 감사의견을 부여하지 마라.
-
-다음 목차를 반드시 사용하라:
-1. 검토 목적 및 범위
-2. 재무제표 계산 일관성 검토
-3. 자산·부채 분류 및 누락 가능성
-4. 재무 위험 평가
-5. 추가로 확인할 증빙 및 질문
-6. 개선 권고사항 (우선순위가 높은 순서로 3개)
-7. 종합 검토 의견
-
-금액은 원 단위로 구체적으로 언급하고, 입력값으로 확인할 수 없는 부분은 한계를 밝혀라.
-
-검토 데이터(JSON):
-{json.dumps(audit_payload, ensure_ascii=False, indent=2)}
-"""
-
-        with st.spinner("Gemini가 재무자료를 검토하고 있습니다..."):
-            try:
-                audit_client = genai.Client(api_key=api_key)
-                audit_response = audit_client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=audit_prompt,
-                )
-                audit_text = audit_response.text
-
-                if audit_text and audit_text.strip():
-                    st.markdown("#### 생성된 교육용 검토 보고서")
-                    st.markdown(audit_text)
-                    st.caption(
-                        "본 보고서는 사용자가 입력한 자료를 바탕으로 생성된 교육용 참고자료이며, "
-                        "실제 외부감사인의 감사보고서가 아닙니다."
-                    )
-                else:
-                    st.error("Gemini에서 검토 의견을 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
-            except Exception as error:
-                st.error("외부 감사인 AI 검토 중 오류가 발생했습니다.")
-                st.caption("API 키, 모델 사용 가능 여부, 무료 사용량 한도 및 네트워크 상태를 확인해 주세요.")
-                st.code(str(error))
-
-    elif not ai_available:
-        st.warning("Gemini API 키가 설정되어 있지 않아 AI 검토 보고서를 생성할 수 없습니다. 위의 시기별 분석 탭과 동일한 GEMINI_API_KEY 설정을 사용합니다.")
-
-    st.caption(
-        "검토 범위는 현재 입력된 자료에 한정됩니다. 실제 감사처럼 독립적인 증빙 확인이나 "
-        "거래처 조회를 수행하지 않으며, 검토 결과가 재무자료의 정확성을 보증하지 않습니다."
-    )
-
-# -------------------- Export --------------------
+# 기존 화면의 다섯 탭과 하단 독립 진단 위치를 유지한다.
+# 먼저 독립 진단을 계산한 다음, 아래에서 이미 만든 tab5 컨테이너를 채운다.
+# Streamlit은 with tab5: 블록의 코드 위치와 관계없이 내용을 해당 탭 안에 표시한다.
 st.divider()
-all_rows = pd.concat([income_df, bs], ignore_index=True)
-col1, col2 = st.columns([1, 3])
-
-with col1:
-    st.download_button(
-        "📥 현재 재무 데이터 CSV 다운로드",
-        all_rows.to_csv(index=False).encode("utf-8-sig"),
-        file_name="my_financial_statements.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-with col2:
-    st.caption(
-        "현재 재무 데이터 CSV에는 손익계산서·재무상태표가 포함됩니다. "
-        "시기별 분석 자료는 아래 별도 파일로 내려받을 수 있습니다."
-    )
-
+st.subheader("📥 데이터 내려받기")
+current_export = pd.concat([
+    income_df.assign(재무제표="손익계산서"),
+    balance_df.assign(재무제표="재무상태표"),
+], ignore_index=True)
+current_export["자료 성격"] = current_source
+current_export = current_export[["자료 성격", "재무제표", "구분", "항목", "금액(원)"]]
+st.download_button(
+    "📥 현재 재무 데이터 CSV 다운로드", csv_bytes(current_export),
+    file_name="my_financial_statements.csv", mime="text/csv", width="stretch",
+)
 period_export_rows = []
-for period in period_names:
-    values = period_data[period]
-    period_export_rows.append({
-        "시기": period,
-        "총수입": values["total_income"],
-        "총지출": values["total_expense"],
-        "순손익": values["net"],
-        "저축·잔여율(%)": round(values["saving_rate"], 1),
-    })
-    for key, label in category_labels.items():
+for name, data in period_data.items():
+    for group, labels in [("수입", INCOME_LABELS), ("지출", PERIOD_EXPENSE_LABELS)]:
+        for key, label in labels.items():
+            period_export_rows.append({
+                "자료 성격": period_source, "시기": name, "구분": group,
+                "항목": label, "값": data["amounts"][key], "단위": "원",
+            })
+    for label, value, unit in [
+        ("총수입", data["total_income"], "원"), ("총지출", data["total_expense"], "원"),
+        ("순손익", data["net"], "원"), ("수입 대비 잔여율", data["saving_rate_percent"], "%"),
+    ]:
         period_export_rows.append({
-            "시기": period,
-            "항목": label,
-            "금액(원)": values[key],
+            "자료 성격": period_source, "시기": name, "구분": "요약", "항목": label,
+            "값": None if value is None else round(value, 2), "단위": unit,
         })
-
 period_export_df = pd.DataFrame(period_export_rows)
 st.download_button(
-    "📥 시기별 분석 데이터 CSV 다운로드",
-    period_export_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="period_finance_comparison.csv",
-    mime="text/csv",
+    "📥 시기별 분석 데이터 CSV 다운로드", csv_bytes(period_export_df),
+    file_name="period_finance_comparison.csv", mime="text/csv", width="stretch",
 )
+st.caption("금액 상세와 합계 행이 함께 들어 있습니다. 합계 행까지 다시 더하면 이중 합산되므로 구분해서 사용하세요.")
 
-# -------------------- Independence readiness assessment --------------------
-st.divider()
-st.header("🏡 대학생 완전 독립 준비 진단")
-st.write(
-    "현재 재무 상태와 독립 목표를 바탕으로 목돈 준비 정도와 "
-    "부모님 용돈 없이 독립생활을 유지할 수 있는지를 점검합니다."
-)
+# 중요: 이 함수가 반환한 plan을 받은 뒤에만 감사 payload를 만든다.
+plan = render_independence(snapshot)
 
-st.subheader("① 나의 독립 목표 설정")
-goal_col1, goal_col2, goal_col3 = st.columns(3)
-
-with goal_col1:
-    independence_goal = st.number_input(
-        "목표 독립 자금 (원)",
-        min_value=0,
-        value=10_000_000,
-        step=500_000,
-        key="independence_goal",
-        help="보증금, 초기 정착비, 비상금 등을 합산한 목표 금액입니다.",
+with tab5:
+    st.subheader("🔎 외부 감사인 관점의 재무 검토")
+    st.info(
+        "입력값만 살펴보는 교육용 모의 검토입니다. 실제 증빙 확인이나 독립적인 잔액 조회를 하지 않으며 "
+        "실제 회계감사·감사의견이 아닙니다."
     )
-
-with goal_col2:
-    estimated_independent_expenses = st.number_input(
-        "독립 후 예상 월 지출 (원)",
-        min_value=0,
-        value=max(int(expenses), 800_000),
-        step=50_000,
-        key="estimated_independent_expenses",
-        help="독립생활을 시작한 뒤 매월 지출할 것으로 예상하는 금액입니다.",
+    review = review_snapshot(snapshot)
+    arithmetic_ok = review["arithmetic_consistency"]
+    audit_df = pd.DataFrame([
+        {
+            "검토 영역": "계산 일관성", "결과": "내부 재집계 일치" if arithmetic_ok else "확인 필요",
+            "검토 내용": "같은 입력값을 다시 더한 프로그램 내부 점검. 증빙의 정확성을 뜻하지 않음.",
+        },
+        {
+            "검토 영역": "분류 및 완전성", "결과": "추가 확인 필요",
+            "검토 내용": "카드대금·차입금·계좌이체·미입력 자산·부채의 원자료 확인 필요.",
+        },
+        {
+            "검토 영역": "재무 위험", "결과": "주의 항목 있음" if review["risk_indicators"] else "입력 지표 확인",
+            "검토 내용": "월 수지·부채·현금 보유 기간·실제 용돈 비중을 함께 확인.",
+        },
+    ])
+    st.markdown("### ① 검토 항목별 결과")
+    st.dataframe(audit_df, width="stretch", hide_index=True)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("계산 일관성", "내부 재집계 일치" if arithmetic_ok else "확인 필요")
+    c2.metric("자산 대비 부채 비율", percent(snapshot["debt_ratio_percent"]))
+    c3.metric("현금 보유 기간", months_text(snapshot["cash_reserve_months"]))
+    st.markdown("### ② 확인이 필요한 사항")
+    for note in review["classification_notes"]:
+        st.write(f"• {note}")
+    for risk in review["risk_indicators"]:
+        st.warning(risk)
+    if not review["risk_indicators"]:
+        st.info("설정한 교육용 경고 조건에 해당하는 항목이 없습니다. 자료의 완전성이나 미래의 안정성을 보장하지는 않습니다.")
+    st.markdown("### ③ 검토 범위 및 한계")
+    for limitation in review["limitations"]:
+        st.write(f"• {limitation}")
+    audit_payload = {
+        "current_data_source": current_source,
+        "monthly_financials": snapshot,
+        "input_labels": {
+            **INCOME_LABELS, **CURRENT_EXPENSE_LABELS, **ASSET_LABELS, **LIABILITY_LABELS,
+        },
+        "period_comparison": period_payload,
+        "independence_plan": plan,
+        "python_checks": review,
+        "assumptions": [
+            "수입·지출은 같은 월의 교육용 생활 수지, 자산·부채는 같은 월말 잔액으로 가정함.",
+            "독립 자금은 순자산 전액 활용 및 월 순손익 저축을 가정하며 현금흐름표는 제공하지 않음.",
+            "세금·대출 원금 상환·일시 지출 등은 별도 확인이 필요함.",
+        ],
+    }
+    st.divider()
+    render_ai_panel(
+        "auditor", "④ Gemini AI 검토 의견 및 개선 권고", "🔎 외부 감사인 검토 보고서 생성", audit_payload,
+        "너는 대학생 개인 재무자료를 검토하는 교육용 모의 검토자다. 실제 감사업무나 감사의견이 "
+        "아니라는 점을 명시하라. 증빙을 확인하지 않았으므로 진위·완전성을 확정하지 마라. "
+        "확인된 계산 사실·잠재 위험·추가 확인을 구분하고 오류가 확정되지 않았다면 단정하지 마라. "
+        "카드 사용액을 지출에, 미결제액을 부채에 함께 기록하는 것 자체는 중복이 아니다. "
+        "사용 때와 결제 때 같은 거래를 지출로 두 번 기록했는지 확인하도록 안내하라. "
+        "같은 입력값의 내부 재집계 일치를 실제 거래 검증으로 표현하지 마라. "
+        "기업회계기준 위반이라고 단정하거나 적정·한정·부적정·의견거절 같은 감사의견을 부여하지 마라. "
+        "반드시 다음 목차로 작성하라: "
+        "1. 검토 목적 및 범위 / 2. 재무제표 계산 일관성 검토 / "
+        "3. 자산·부채 분류 및 누락 가능성 / 4. 재무 위험 평가 / "
+        "5. 추가로 확인할 증빙 및 질문 / 6. 개선 권고사항(우선순위순 3개) / 7. 종합 검토 의견. "
+        "금액을 원 단위로 구체적으로 제시하고 확인할 수 없는 사항의 한계를 밝혀라.",
+        api_key, model,
     )
-
-with goal_col3:
-    target_months = st.number_input(
-        "목표 달성 기간 (개월)",
-        min_value=1,
-        value=24,
-        step=1,
-        key="independence_target_months",
-        help="목표 독립 자금을 모으기까지 계획한 기간입니다.",
-    )
-
-# Current net assets and monthly net income are calculated from the
-# financial data entered in the sidebar above.
-remaining_goal = max(independence_goal - net_assets, 0)
-required_monthly_saving = (
-    remaining_goal / target_months if target_months > 0 else 0
-)
-achievement_rate = (
-    max(0, min(net_assets / independence_goal * 100, 100))
-    if independence_goal > 0
-    else 100
-)
-
-st.subheader("② 독립 자금 준비 현황")
-ind_col1, ind_col2, ind_col3, ind_col4 = st.columns(4)
-
-ind_col1.metric("현재 순자산", f"{net_assets:,.0f}원")
-ind_col2.metric("목표까지 남은 금액", f"{remaining_goal:,.0f}원")
-ind_col3.metric("월 필요 저축액", f"{required_monthly_saving:,.0f}원")
-ind_col4.metric("현재 월 순손익", f"{net_income:,.0f}원")
-
-st.markdown("**독립 자금 목표 달성률**")
-st.progress(achievement_rate / 100)
-st.caption(
-    f"현재 순자산 기준 목표 달성률: {achievement_rate:.1f}% "
-    f"({net_assets:,.0f}원 / 목표 {independence_goal:,.0f}원)"
-)
-
-if independence_goal <= 0:
-    st.info("목표 독립 자금을 0원보다 큰 금액으로 설정하면 달성 상태를 확인할 수 있습니다.")
-elif net_assets >= independence_goal:
-    st.success(
-        "🎉 현재 순자산이 목표 독립 자금 이상입니다. "
-        "다만 실제 독립 전에는 보증금, 이사비, 초기 생활비와 비상금 등을 "
-        "다시 확인하는 것이 좋습니다."
-    )
-elif net_income <= 0:
-    st.warning(
-        "현재 월 순손익이 0원 이하입니다. 독립 자금을 모으기 전에 "
-        "고정·변동 지출을 점검하거나 수입을 늘려 월간 흑자로 전환하는 것이 우선입니다."
-    )
-elif net_income >= required_monthly_saving:
-    estimated_months_to_goal = math.ceil(remaining_goal / net_income)
-    st.success(
-        f"현재 월 순손익이 목표 기간 내 월 필요 저축액 이상입니다. "
-        f"현재 순손익이 매월 유지된다고 가정하면 약 "
-        f"{estimated_months_to_goal}개월 후 목표 자금에 도달할 수 있습니다."
-    )
-else:
-    monthly_shortfall = required_monthly_saving - net_income
-    st.warning(
-        f"현재 월 순손익만으로는 설정한 기간 안에 목표 자금을 모으기 어렵습니다. "
-        f"목표 기간을 맞추려면 매월 약 {monthly_shortfall:,.0f}원의 "
-        f"추가 여유 자금이 필요합니다."
-    )
-
-st.caption(
-    "계산 가정: 현재 순자산을 독립 자금으로 활용할 수 있고, "
-    "현재 월 순손익을 매월 저축할 수 있다고 단순 가정합니다. "
-    "실제 자금 도달 시점은 수입·지출 변화와 자금 사용 여부에 따라 달라집니다."
-)
-
-st.divider()
-st.subheader("③ 부모님 용돈 없이 독립생활 유지하기")
-income_without_allowance = wage + other_income
-independent_monthly_balance = (
-    income_without_allowance - estimated_independent_expenses
-)
-
-ind2_col1, ind2_col2, ind2_col3 = st.columns(3)
-ind2_col1.metric(
-    "용돈 제외 월수입",
-    f"{income_without_allowance:,.0f}원",
-)
-ind2_col2.metric(
-    "독립 후 예상 월 지출",
-    f"{estimated_independent_expenses:,.0f}원",
-)
-ind2_col3.metric(
-    "월 여유 / 부족액",
-    f"{independent_monthly_balance:+,.0f}원",
-    delta=f"{independent_monthly_balance:+,.0f}원",
-)
-
-if independent_monthly_balance >= 0:
-    st.success(
-        f"✅ 현재 입력한 알바·근로 수입과 기타 수입만으로 "
-        f"예상 독립 생활비를 감당할 수 있습니다. "
-        f"매월 약 {independent_monthly_balance:,.0f}원의 여유가 있습니다."
-    )
-else:
-    monthly_income_gap = abs(independent_monthly_balance)
-    st.warning(
-        f"현재는 부모님 용돈을 제외한 수입만으로 독립 후 생활비를 "
-        f"충당하기 어렵습니다. 매월 약 {monthly_income_gap:,.0f}원의 "
-        f"수입을 추가로 확보하거나 같은 금액만큼 예상 지출을 줄여야 합니다."
-    )
-
-st.caption(
-    "이 진단은 입력한 월 근로·기타 수입과 예상 생활비만 비교합니다. "
-    "수입의 지속 가능성, 보증금 대출 상환, 초기 정착비, 세금 및 예상치 못한 지출은 "
-    "별도로 고려해야 합니다."
-)
+    st.caption("검토 결과는 사용자가 입력한 자료의 정확성을 보증하지 않습니다.")
