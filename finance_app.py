@@ -71,8 +71,8 @@ k2.metric("월 총지출", f"{expenses:,.0f}원")
 k3.metric("월 순손익", f"{net_income:,.0f}원", delta=f"{net_income:,.0f}원")
 k4.metric("순자산", f"{net_assets:,.0f}원")
 
-tab1, tab2, tab3, tab4 = st.tabs(
-    ["📑 손익계산서", "🏦 재무상태표", "🧠 재무 진단", "🎓 시기별 분석"]
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["📑 손익계산서", "🏦 재무상태표", "🧠 재무 진단", "🎓 시기별 분석", "🔎 외부 감사인 검토"]
 )
 
 with tab1:
@@ -388,6 +388,233 @@ GEMINI_API_KEY = "여기에_본인의_Gemini_API_키"
                     "무료 사용량 한도 및 네트워크 상태를 점검하면 됩니다."
                 )
                 st.code(str(error))
+
+
+# -------------------- External auditor-style review --------------------
+with tab5:
+    st.subheader("🔎 외부 감사인 관점의 재무 검토")
+    st.write(
+        "입력된 재무자료의 계산 일관성, 분류 및 누락 가능성, 재무 위험을 "
+        "검토하고 교육용 검토 의견과 개선 권고를 제공합니다."
+    )
+    st.info(
+        "이 기능은 입력값을 바탕으로 한 교육용 모의 검토입니다. "
+        "법정 외부감사, 회계감사 기준에 따른 감사업무 또는 실제 감사의견이 아닙니다."
+    )
+
+    # Deterministic checks are performed in Python before asking Gemini to interpret them.
+    audit_checks = []
+
+    # 1) Arithmetic and statement consistency
+    calculated_income = allowance + wage + other_income
+    calculated_expenses = rent + food + transport + phone + shopping + other_expense
+    calculated_assets = cash + savings
+    calculated_liabilities = loan + card_due
+    calculated_net_assets = calculated_assets - calculated_liabilities
+
+    arithmetic_ok = (
+        income == calculated_income
+        and expenses == calculated_expenses
+        and assets == calculated_assets
+        and liabilities == calculated_liabilities
+        and net_assets == calculated_net_assets
+        and net_income == income - expenses
+    )
+    audit_checks.append({
+        "검토 영역": "계산 일관성",
+        "결과": "정상" if arithmetic_ok else "확인 필요",
+        "검토 내용": "입력 항목 합계와 요약 수치의 일치 여부"
+    })
+
+    # 2) Classification and completeness prompts. These are not asserted as errors.
+    classification_notes = []
+    if card_due > 0:
+        classification_notes.append(
+            "카드 미결제액이 부채로 반영되어 있습니다. 해당 카드 사용액이 지출에도 이미 포함됐는지 확인해 이중 계산 여부를 점검하세요."
+        )
+    if loan > 0:
+        classification_notes.append(
+            "대출·차입금 잔액이 입력되어 있습니다. 상환 예정액, 이자 및 만기 정보를 별도로 확인하세요."
+        )
+    if cash == 0 and savings == 0:
+        classification_notes.append(
+            "현금·통장 및 저축·예금 잔액이 모두 0원입니다. 실제 보유 자산의 누락 여부를 확인하세요."
+        )
+    if other_income > 0 or other_expense > 0:
+        classification_notes.append(
+            "기타 수입·지출 항목이 존재합니다. 거래 성격을 설명할 수 있도록 세부 내역이나 증빙을 보관하는 것이 좋습니다."
+        )
+    if not classification_notes:
+        classification_notes.append(
+            "현재 입력값만으로 뚜렷한 분류 확인 항목은 발견되지 않았습니다. 다만 입력하지 않은 계좌, 현금, 미지급금 등이 없는지는 별도로 확인해야 합니다."
+        )
+
+    audit_checks.append({
+        "검토 영역": "분류 및 완전성",
+        "결과": "추가 확인" if any([card_due > 0, loan > 0, cash == 0 and savings == 0, other_income > 0, other_expense > 0]) else "자료 확인",
+        "검토 내용": "카드 미결제액, 차입금, 기타 항목 및 미입력 자산·부채 가능성"
+    })
+
+    # 3) Financial risk indicators
+    audit_risks = []
+    if net_income < 0:
+        audit_risks.append("월간 지출이 수입을 초과하여 적자가 발생했습니다.")
+    if assets > 0 and debt_ratio >= 50:
+        audit_risks.append(f"자산 대비 부채 비율이 {debt_ratio:.1f}%로 계산됩니다. 부채 구성과 상환 능력을 추가 검토하세요.")
+    elif assets == 0 and liabilities > 0:
+        audit_risks.append("입력된 자산은 0원이고 부채는 존재합니다. 자산 누락 여부와 단기 상환 부담을 확인하세요.")
+    if expenses > 0 and reserve_months < 1:
+        audit_risks.append(f"현금 잔액으로 감당 가능한 기간이 약 {reserve_months:.1f}개월입니다. 비상자금 부족 가능성이 있습니다.")
+    if income > 0 and wage / income < 0.25 and allowance > 0:
+        audit_risks.append("총수입 중 용돈 비중이 상대적으로 큽니다. 용돈이 중단될 경우를 가정한 별도 현금흐름 검토가 필요합니다.")
+    if not audit_risks:
+        audit_risks.append("현재 계산된 주요 지표에서 뚜렷한 경고 신호는 확인되지 않았습니다. 이는 입력자료의 완전성이나 미래의 안정성을 보증하지 않습니다.")
+
+    audit_checks.append({
+        "검토 영역": "재무 위험",
+        "결과": "주의" if net_income < 0 or (assets > 0 and debt_ratio >= 50) or (expenses > 0 and reserve_months < 1) else "지표 확인",
+        "검토 내용": "월간 손익, 부채 비율, 현금 보유 기간 및 수입 의존도"
+    })
+
+    audit_df = pd.DataFrame(audit_checks)
+    st.markdown("### ① 검토 항목별 결과")
+    st.dataframe(audit_df, use_container_width=True, hide_index=True)
+
+    audit_col1, audit_col2, audit_col3 = st.columns(3)
+    audit_col1.metric("계산 일관성", "정상" if arithmetic_ok else "확인 필요")
+    audit_col2.metric("자산 대비 부채 비율", f"{debt_ratio:.1f}%")
+    audit_col3.metric("현금 보유 기간", f"{reserve_months:.1f}개월")
+
+    st.markdown("### ② 확인이 필요한 사항")
+    for note in classification_notes:
+        st.write(f"• {note}")
+    for risk in audit_risks:
+        st.warning(risk)
+
+    st.markdown("### ③ 외부 감사인 관점의 검토 범위")
+    st.write(
+        "- **재무제표 계산:** 입력된 수입·지출·자산·부채 합계 및 순자산 계산을 재검산합니다.\n"
+        "- **분류 및 완전성:** 카드 미결제액, 차입금, 기타 항목과 입력 누락 가능성을 확인하도록 안내합니다.\n"
+        "- **위험 평가:** 적자, 부채 부담, 현금 보유 기간 및 수입 의존도를 검토합니다.\n"
+        "- **증빙 확인:** 실제 거래내역·영수증·계좌 잔액을 확인하지 못하므로 자료의 진위나 완전성을 확정하지 않습니다."
+    )
+
+    st.divider()
+    st.markdown("### ④ Gemini AI 검토 의견 및 개선 권고")
+    st.write(
+        "Python이 계산한 지표와 확인 사항을 Gemini에 전달해 종합적인 교육용 검토 보고서를 생성합니다."
+    )
+
+    if st.button("🔎 외부 감사인 검토 보고서 생성", type="primary", key="generate_auditor_report", disabled=not ai_available):
+        audit_payload = {
+            "monthly_financials": {
+                "income": income,
+                "income_breakdown": {
+                    "allowance": allowance,
+                    "wage": wage,
+                    "other_income": other_income
+                },
+                "expenses": expenses,
+                "expense_breakdown": {
+                    "rent": rent,
+                    "food": food,
+                    "transport": transport,
+                    "phone": phone,
+                    "shopping_leisure": shopping,
+                    "other_expense": other_expense
+                },
+                "net_income": net_income,
+                "assets": assets,
+                "asset_breakdown": {"cash": cash, "savings": savings},
+                "liabilities": liabilities,
+                "liability_breakdown": {"loan": loan, "card_due": card_due},
+                "net_assets": net_assets,
+                "saving_rate_percent": round(saving_rate, 1),
+                "debt_ratio_percent": round(debt_ratio, 1),
+                "cash_reserve_months": round(reserve_months, 1)
+            },
+            "period_comparison": {
+                period: {
+                    "income": period_data[period]["total_income"],
+                    "expenses": period_data[period]["total_expense"],
+                    "net": period_data[period]["net"],
+                    "saving_rate_percent": round(period_data[period]["saving_rate"], 1)
+                }
+                for period in period_names
+            },
+            "independence_plan": {
+                "goal_fund": independence_goal,
+                "remaining_goal": remaining_goal,
+                "required_monthly_saving": round(required_monthly_saving),
+                "estimated_independent_monthly_expenses": estimated_independent_expenses,
+                "income_without_allowance": income_without_allowance,
+                "independent_monthly_balance": independent_monthly_balance
+            },
+            "python_checks": {
+                "arithmetic_consistency": arithmetic_ok,
+                "classification_notes": classification_notes,
+                "risk_indicators": audit_risks
+            }
+        }
+
+        audit_prompt = f"""
+너는 대학생의 개인 재무자료를 검토하는 교육용 외부 감사인 역할을 수행한다.
+아래 제공된 입력 데이터만을 근거로 한국어 검토 보고서를 작성하라.
+
+중요한 제한:
+- 이 결과는 교육용 모의 검토이며 법정 외부감사, 실제 회계감사 또는 감사의견이 아니다.
+- 실제 증빙, 계좌, 계약서, 영수증을 확인하지 않았으므로 자료의 진위·완전성을 확정하지 마라.
+- 확인된 계산 사실, 잠재적 위험, 추가 확인이 필요한 사항을 명확히 구분하라.
+- 데이터에 없는 거래나 사실을 만들어내지 마라.
+- 오류가 확정되지 않은 경우 '오류'라고 단정하지 말고 '확인 필요' 또는 '누락 가능성'이라고 표현하라.
+- 카드 미결제액이 부채로 반영된 점과 카드 사용액이 지출에도 포함됐을 때의 이중 계산 가능성을 검토하라.
+- 개인 재무자료이므로 기업회계기준 위반이나 적정/한정/부적정/의견거절 등 법정 감사의견을 부여하지 마라.
+
+다음 목차를 반드시 사용하라:
+1. 검토 목적 및 범위
+2. 재무제표 계산 일관성 검토
+3. 자산·부채 분류 및 누락 가능성
+4. 재무 위험 평가
+5. 추가로 확인할 증빙 및 질문
+6. 개선 권고사항 (우선순위가 높은 순서로 3개)
+7. 종합 검토 의견
+
+금액은 원 단위로 구체적으로 언급하고, 입력값으로 확인할 수 없는 부분은 한계를 밝혀라.
+
+검토 데이터(JSON):
+{json.dumps(audit_payload, ensure_ascii=False, indent=2)}
+"""
+
+        with st.spinner("Gemini가 재무자료를 검토하고 있습니다..."):
+            try:
+                audit_client = genai.Client(api_key=api_key)
+                audit_response = audit_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=audit_prompt,
+                )
+                audit_text = audit_response.text
+
+                if audit_text and audit_text.strip():
+                    st.markdown("#### 생성된 교육용 검토 보고서")
+                    st.markdown(audit_text)
+                    st.caption(
+                        "본 보고서는 사용자가 입력한 자료를 바탕으로 생성된 교육용 참고자료이며, "
+                        "실제 외부감사인의 감사보고서가 아닙니다."
+                    )
+                else:
+                    st.error("Gemini에서 검토 의견을 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
+            except Exception as error:
+                st.error("외부 감사인 AI 검토 중 오류가 발생했습니다.")
+                st.caption("API 키, 모델 사용 가능 여부, 무료 사용량 한도 및 네트워크 상태를 확인해 주세요.")
+                st.code(str(error))
+
+    elif not ai_available:
+        st.warning("Gemini API 키가 설정되어 있지 않아 AI 검토 보고서를 생성할 수 없습니다. 위의 시기별 분석 탭과 동일한 GEMINI_API_KEY 설정을 사용합니다.")
+
+    st.caption(
+        "검토 범위는 현재 입력된 자료에 한정됩니다. 실제 감사처럼 독립적인 증빙 확인이나 "
+        "거래처 조회를 수행하지 않으며, 검토 결과가 재무자료의 정확성을 보증하지 않습니다."
+    )
 
 # -------------------- Export --------------------
 st.divider()
