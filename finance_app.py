@@ -1,4 +1,5 @@
 import json
+import math
 
 import pandas as pd
 import streamlit as st
@@ -431,4 +432,148 @@ st.download_button(
     period_export_df.to_csv(index=False).encode("utf-8-sig"),
     file_name="period_finance_comparison.csv",
     mime="text/csv",
+)
+
+# -------------------- Independence readiness assessment --------------------
+st.divider()
+st.header("🏡 대학생 완전 독립 준비 진단")
+st.write(
+    "현재 재무 상태와 독립 목표를 바탕으로 목돈 준비 정도와 "
+    "부모님 용돈 없이 독립생활을 유지할 수 있는지를 점검합니다."
+)
+
+st.subheader("① 나의 독립 목표 설정")
+goal_col1, goal_col2, goal_col3 = st.columns(3)
+
+with goal_col1:
+    independence_goal = st.number_input(
+        "목표 독립 자금 (원)",
+        min_value=0,
+        value=10_000_000,
+        step=500_000,
+        key="independence_goal",
+        help="보증금, 초기 정착비, 비상금 등을 합산한 목표 금액입니다.",
+    )
+
+with goal_col2:
+    estimated_independent_expenses = st.number_input(
+        "독립 후 예상 월 지출 (원)",
+        min_value=0,
+        value=max(int(expenses), 800_000),
+        step=50_000,
+        key="estimated_independent_expenses",
+        help="독립생활을 시작한 뒤 매월 지출할 것으로 예상하는 금액입니다.",
+    )
+
+with goal_col3:
+    target_months = st.number_input(
+        "목표 달성 기간 (개월)",
+        min_value=1,
+        value=24,
+        step=1,
+        key="independence_target_months",
+        help="목표 독립 자금을 모으기까지 계획한 기간입니다.",
+    )
+
+# Current net assets and monthly net income are calculated from the
+# financial data entered in the sidebar above.
+remaining_goal = max(independence_goal - net_assets, 0)
+required_monthly_saving = (
+    remaining_goal / target_months if target_months > 0 else 0
+)
+achievement_rate = (
+    max(0, min(net_assets / independence_goal * 100, 100))
+    if independence_goal > 0
+    else 100
+)
+
+st.subheader("② 독립 자금 준비 현황")
+ind_col1, ind_col2, ind_col3, ind_col4 = st.columns(4)
+
+ind_col1.metric("현재 순자산", f"{net_assets:,.0f}원")
+ind_col2.metric("목표까지 남은 금액", f"{remaining_goal:,.0f}원")
+ind_col3.metric("월 필요 저축액", f"{required_monthly_saving:,.0f}원")
+ind_col4.metric("현재 월 순손익", f"{net_income:,.0f}원")
+
+st.markdown("**독립 자금 목표 달성률**")
+st.progress(achievement_rate / 100)
+st.caption(
+    f"현재 순자산 기준 목표 달성률: {achievement_rate:.1f}% "
+    f"({net_assets:,.0f}원 / 목표 {independence_goal:,.0f}원)"
+)
+
+if independence_goal <= 0:
+    st.info("목표 독립 자금을 0원보다 큰 금액으로 설정하면 달성 상태를 확인할 수 있습니다.")
+elif net_assets >= independence_goal:
+    st.success(
+        "🎉 현재 순자산이 목표 독립 자금 이상입니다. "
+        "다만 실제 독립 전에는 보증금, 이사비, 초기 생활비와 비상금 등을 "
+        "다시 확인하는 것이 좋습니다."
+    )
+elif net_income <= 0:
+    st.warning(
+        "현재 월 순손익이 0원 이하입니다. 독립 자금을 모으기 전에 "
+        "고정·변동 지출을 점검하거나 수입을 늘려 월간 흑자로 전환하는 것이 우선입니다."
+    )
+elif net_income >= required_monthly_saving:
+    estimated_months_to_goal = math.ceil(remaining_goal / net_income)
+    st.success(
+        f"현재 월 순손익이 목표 기간 내 월 필요 저축액 이상입니다. "
+        f"현재 순손익이 매월 유지된다고 가정하면 약 "
+        f"{estimated_months_to_goal}개월 후 목표 자금에 도달할 수 있습니다."
+    )
+else:
+    monthly_shortfall = required_monthly_saving - net_income
+    st.warning(
+        f"현재 월 순손익만으로는 설정한 기간 안에 목표 자금을 모으기 어렵습니다. "
+        f"목표 기간을 맞추려면 매월 약 {monthly_shortfall:,.0f}원의 "
+        f"추가 여유 자금이 필요합니다."
+    )
+
+st.caption(
+    "계산 가정: 현재 순자산을 독립 자금으로 활용할 수 있고, "
+    "현재 월 순손익을 매월 저축할 수 있다고 단순 가정합니다. "
+    "실제 자금 도달 시점은 수입·지출 변화와 자금 사용 여부에 따라 달라집니다."
+)
+
+st.divider()
+st.subheader("③ 부모님 용돈 없이 독립생활 유지하기")
+income_without_allowance = wage + other_income
+independent_monthly_balance = (
+    income_without_allowance - estimated_independent_expenses
+)
+
+ind2_col1, ind2_col2, ind2_col3 = st.columns(3)
+ind2_col1.metric(
+    "용돈 제외 월수입",
+    f"{income_without_allowance:,.0f}원",
+)
+ind2_col2.metric(
+    "독립 후 예상 월 지출",
+    f"{estimated_independent_expenses:,.0f}원",
+)
+ind2_col3.metric(
+    "월 여유 / 부족액",
+    f"{independent_monthly_balance:+,.0f}원",
+    delta=f"{independent_monthly_balance:+,.0f}원",
+)
+
+if independent_monthly_balance >= 0:
+    st.success(
+        f"✅ 현재 입력한 알바·근로 수입과 기타 수입만으로 "
+        f"예상 독립 생활비를 감당할 수 있습니다. "
+        f"매월 약 {independent_monthly_balance:,.0f}원의 여유가 있습니다."
+    )
+else:
+    monthly_income_gap = abs(independent_monthly_balance)
+    st.warning(
+        f"현재는 부모님 용돈을 제외한 수입만으로 독립 후 생활비를 "
+        f"충당하기 어렵습니다. 매월 약 {monthly_income_gap:,.0f}원의 "
+        f"수입을 추가로 확보하거나 같은 금액만큼 예상 지출을 줄여야 합니다."
+    )
+
+st.caption(
+    "이 진단은 입력한 월 근로·기타 수입과 예상 생활비만 비교합니다. "
+    "수입의 지속 가능성, 보증금 대출 상환, 초기 정착비, 세금 및 예상치 못한 지출은 "
+    "별도로 고려해야 합니다."
 )
